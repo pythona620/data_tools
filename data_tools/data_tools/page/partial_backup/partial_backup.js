@@ -36,150 +36,188 @@ class PartialBackupPage {
 
 		this.page.main.html(`
 			<div class="partial-backup-container">
+
+				<!-- Options Card -->
 				<div class="frappe-card">
 					<div class="frappe-card-head">
-						<h4>Select DocTypes for Backup</h4>
-						<p class="text-muted small" style="margin: 5px 0 0 0;">
-							Create an immediate backup or <a href="#List/Backup Schedule">configure scheduled backups</a>
+						<h4>Create Backup</h4>
+						<p class="text-muted small" style="margin:5px 0 0 0;">
+							Select doctypes and optional site components, then click <strong>Create Backup</strong>.
+							Or <a href="#List/Backup Schedule">configure a schedule</a>.
 						</p>
 					</div>
 					<div class="frappe-card-body">
+
+						<!-- Filters row -->
 						<div class="row">
 							<div class="col-sm-6">
 								<div class="form-group">
-									<label>Filter by Apps (Multi-select)</label>
+									<label class="control-label">Filter by App</label>
 									<div id="app-filter"></div>
-									<p class="help-box small text-muted">Select one or more apps to filter DocTypes</p>
 								</div>
 							</div>
 							<div class="col-sm-6">
 								<div class="form-group">
-									<label>Filter by Module</label>
+									<label class="control-label">Filter by Module</label>
 									<div id="module-filter"></div>
 								</div>
 							</div>
 						</div>
+
+						<!-- DocType search + list -->
 						<div class="form-group">
-							<label>Search DocTypes</label>
-							<input type="text" class="form-control" id="doctype-search" placeholder="Type to search DocTypes...">
+							<input type="text" class="form-control" id="doctype-search" placeholder="Search DocTypes&hellip;">
 						</div>
 						<div class="form-group">
-							<label>
-								Select DocTypes
-								<span class="text-muted" id="selected-count">(0 selected)</span>
-								<button class="btn btn-xs btn-default" id="select-all-btn" style="margin-left: 10px;">Select All</button>
+							<label class="control-label">
+								DocTypes
+								<span class="text-muted" id="selected-count" style="font-weight:normal;">(0 selected)</span>
+								<button class="btn btn-xs btn-default" id="select-all-btn" style="margin-left:8px;">Select All</button>
 								<button class="btn btn-xs btn-default" id="deselect-all-btn">Deselect All</button>
 							</label>
-							<div id="doctype-list" style="max-height: 400px; overflow-y: auto; border: 1px solid #d1d8dd; padding: 10px; border-radius: 4px; background: white;"></div>
+							<div id="doctype-list" style="max-height:350px;overflow-y:auto;border:1px solid #d1d8dd;padding:10px;border-radius:4px;background:#fff;"></div>
 						</div>
+
+						<!-- Export format -->
 						<div class="form-group">
-							<label>Export Format</label>
+							<label class="control-label">Export Format</label>
 							<div id="export-format"></div>
 						</div>
+
+						<!-- Include file attachments -->
 						<div class="form-group">
-							<label>
-								<input type="checkbox" id="include-files-checkbox" style="margin-right: 8px;">
+							<label style="font-weight:normal;cursor:pointer;">
+								<input type="checkbox" id="include-files-checkbox" style="margin-right:6px;">
 								Include File Attachments
 							</label>
-							<p class="help-box small text-muted">Export all file attachments associated with the selected DocTypes</p>
+							<p class="help-box small text-muted" style="margin:2px 0 0 20px;">Export attached files for the selected DocTypes</p>
 						</div>
-						<div class="form-group">
-							<label>
-								<input type="checkbox" id="enable-transformations-checkbox" style="margin-right: 8px;">
-								Enable Field Value Transformations
+
+						<!-- Site components toggle -->
+						<div class="form-group" style="margin-top:10px;">
+							<label style="font-weight:normal;cursor:pointer;">
+								<input type="checkbox" id="enable-site-components" style="margin-right:6px;">
+								Include Site Components
+								<span class="text-muted small" style="font-weight:normal;">(site_config, private &amp; public files)</span>
 							</label>
-							<p class="help-box small text-muted">Transform field values during backup (e.g., change Company from "Test" to "Production")</p>
 						</div>
-						<div id="transformations-section" style="display: none; border: 1px solid #d1d8dd; padding: 15px; border-radius: 4px; background: #f9f9f9; margin-top: 10px;">
-							<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-								<strong>Field Transformations</strong>
+						<div id="site-components-section" style="display:none;border:1px solid #d1d8dd;border-radius:6px;padding:14px;background:#fafafa;margin-bottom:10px;">
+							<div class="row">
+								<div class="col-sm-4">
+									<label style="font-weight:normal;cursor:pointer;display:flex;align-items:center;gap:6px;">
+										<input type="checkbox" class="site-comp-check" value="site_config">
+										<span class="fa fa-cog text-primary"></span> Site Config
+									</label>
+									<p class="text-muted" style="font-size:11px;margin:2px 0 0 20px;">site_config.json</p>
+								</div>
+								<div class="col-sm-4">
+									<label style="font-weight:normal;cursor:pointer;display:flex;align-items:center;gap:6px;">
+										<input type="checkbox" class="site-comp-check" value="private_files">
+										<span class="fa fa-lock text-danger"></span> Private Files
+									</label>
+									<p class="text-muted" style="font-size:11px;margin:2px 0 0 20px;">private/files/</p>
+								</div>
+								<div class="col-sm-4">
+									<label style="font-weight:normal;cursor:pointer;display:flex;align-items:center;gap:6px;">
+										<input type="checkbox" class="site-comp-check" value="public_files">
+										<span class="fa fa-folder-open text-success"></span> Public Files
+									</label>
+									<p class="text-muted" style="font-size:11px;margin:2px 0 0 20px;">public/files/</p>
+								</div>
+							</div>
+							<p class="text-muted" style="font-size:11px;margin:10px 0 0 0;">
+								<span class="fa fa-info-circle"></span>
+								<em>Database data is included via selected DocTypes above.
+								site_config.json contains DB credentials &mdash; store this backup securely.</em>
+							</p>
+						</div>
+
+						<!-- Field transformations -->
+						<div class="form-group">
+							<label style="font-weight:normal;cursor:pointer;">
+								<input type="checkbox" id="enable-transformations-checkbox" style="margin-right:6px;">
+								Field Value Transformations
+							</label>
+						</div>
+						<div id="transformations-section" style="display:none;border:1px solid #d1d8dd;padding:12px;border-radius:4px;background:#f9f9f9;margin-bottom:10px;">
+							<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+								<strong style="font-size:0.9em;">Field Transformations</strong>
 								<button class="btn btn-xs btn-success" id="add-transformation-btn">
-									<span class="fa fa-plus"></span> Add Transformation
+									<span class="fa fa-plus"></span> Add
 								</button>
 							</div>
-							<div id="transformations-list" style="max-height: 300px; overflow-y: auto;">
-								<p class="text-muted small">No transformations added yet. Click "Add Transformation" to begin.</p>
+							<div id="transformations-list" style="max-height:200px;overflow-y:auto;">
+								<p class="text-muted small">No transformations added yet.</p>
 							</div>
 						</div>
+
+						<!-- Table transformations -->
 						<div class="form-group">
-							<label>
-								<input type="checkbox" id="enable-table-transformations-checkbox" style="margin-right: 8px;">
-								Enable Table Name Transformations
+							<label style="font-weight:normal;cursor:pointer;">
+								<input type="checkbox" id="enable-table-transformations-checkbox" style="margin-right:6px;">
+								Table Name Transformations
 							</label>
-							<p class="help-box small text-muted">Rename table names during backup (e.g., change "tabCompeny" to "tabCompany")</p>
 						</div>
-						<div id="table-transformations-section" style="display: none; border: 1px solid #d1d8dd; padding: 15px; border-radius: 4px; background: #f9f9f9; margin-top: 10px;">
-							<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-								<strong>Table Name Transformations</strong>
+						<div id="table-transformations-section" style="display:none;border:1px solid #d1d8dd;padding:12px;border-radius:4px;background:#f9f9f9;margin-bottom:10px;">
+							<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+								<strong style="font-size:0.9em;">Table Name Transformations</strong>
 								<button class="btn btn-xs btn-success" id="add-table-transformation-btn">
-									<span class="fa fa-plus"></span> Add Table Transformation
+									<span class="fa fa-plus"></span> Add
 								</button>
 							</div>
-							<div id="table-transformations-list" style="max-height: 300px; overflow-y: auto;">
-								<p class="text-muted small">No table transformations added yet. Click "Add Table Transformation" to begin.</p>
+							<div id="table-transformations-list" style="max-height:200px;overflow-y:auto;">
+								<p class="text-muted small">No table transformations added yet.</p>
 							</div>
 						</div>
-						<div class="form-group" style="margin-top: 15px;">
+
+						<!-- Action row -->
+						<div style="margin-top:16px;">
 							<button class="btn btn-primary btn-sm" id="create-backup-btn">
 								<span class="fa fa-download"></span> Create Backup
 							</button>
-							<span id="backup-status" class="text-muted" style="margin-left: 15px;"></span>
+							<span id="backup-status" class="text-muted" style="margin-left:14px;font-size:0.92em;"></span>
 						</div>
 					</div>
 				</div>
 
-				<!-- Status Table -->
-				<div class="frappe-card" id="status-table-card" style="display: none; margin-top: 20px;">
+				<!-- Progress Card (hidden until job starts) -->
+				<div class="frappe-card" id="status-table-card" style="display:none;margin-top:16px;">
 					<div class="frappe-card-head">
-						<h4>Backup Progress - Detailed Status</h4>
-						<p class="text-muted small" style="margin: 5px 0 0 0;" id="status-summary"></p>
+						<h4>Backup Progress</h4>
+						<p class="text-muted small" style="margin:5px 0 0 0;" id="status-summary"></p>
 					</div>
-					<div class="frappe-card-body">
-						<div id="status-table-container" style="overflow-x: auto; max-height: 500px; overflow-y: auto;">
-							<table class="table table-bordered" id="status-table">
-								<thead style="position: sticky; top: 0; background: white; z-index: 10;">
+					<div class="frappe-card-body" style="padding:0;">
+						<div style="overflow-x:auto;max-height:500px;overflow-y:auto;">
+							<table class="table table-bordered" id="status-table" style="margin:0;">
+								<thead style="position:sticky;top:0;background:#f8f9fa;z-index:10;">
 									<tr>
-										<th style="width: 5%;">#</th>
-										<th style="width: 25%;">DocType</th>
-										<th style="width: 25%;">Table Name</th>
-										<th style="width: 12%;">Size (MB)</th>
-										<th style="width: 12%;">Records</th>
-										<th style="width: 11%;">Status</th>
-										<th style="width: 10%;">Time</th>
+										<th style="width:4%;">#</th>
+										<th>Name</th>
+										<th>Table / Path</th>
+										<th style="width:10%;">Size (MB)</th>
+										<th style="width:10%;">Records</th>
+										<th style="width:12%;">Status</th>
+										<th style="width:9%;">Time</th>
 									</tr>
 								</thead>
-								<tbody id="status-table-body">
-								</tbody>
+								<tbody id="status-table-body"></tbody>
 							</table>
 						</div>
 					</div>
 				</div>
+
 			</div>
 
 			<style>
-				.status-row-pending {
-					background-color: #f5f5f5 !important;
-				}
-				.status-row-processing {
-					background-color: #e8f4fd !important;
-				}
-				.status-row-completed {
-					background-color: #f0f8ed !important;
-				}
-				.status-row-failed {
-					background-color: #ffe8e8 !important;
-				}
-				#status-table {
-					font-size: 0.95em;
-				}
-				#status-table th {
-					background-color: #f8f9fa;
-					font-weight: 600;
-					border-bottom: 2px solid #dee2e6;
-				}
-				#status-table td {
-					vertical-align: middle;
-				}
+				.partial-backup-container { max-width: 1100px; }
+				.status-row-pending    { background:#f5f5f5 !important; }
+				.status-row-processing { background:#e8f4fd !important; }
+				.status-row-completed  { background:#f0f8ed !important; }
+				.status-row-failed     { background:#ffe8e8 !important; }
+				.status-row-site-component td:nth-child(2) { font-style:italic; }
+				#status-table { font-size:0.93em; }
+				#status-table th { font-weight:600; border-bottom:2px solid #dee2e6; }
+				#status-table td { vertical-align:middle; }
 			</style>
 		`);
 
@@ -582,7 +620,18 @@ class PartialBackupPage {
 		this.page.main.find('#add-table-transformation-btn').on('click', () => {
 			this.show_add_table_transformation_dialog();
 		});
+
+		// Site components toggle
+		this.page.main.find('#enable-site-components').on('change', (e) => {
+			if (e.target.checked) {
+				this.page.main.find('#site-components-section').slideDown();
+			} else {
+				this.page.main.find('#site-components-section').slideUp();
+				this.page.main.find('.site-comp-check').prop('checked', false);
+			}
+		});
 	}
+
 
 	show_add_transformation_dialog() {
 		const dialog = new frappe.ui.Dialog({
@@ -785,8 +834,16 @@ class PartialBackupPage {
 	}
 
 	create_backup() {
+		// Must have either doctypes OR at least one site component checked
+		const site_comps_checked = this.page.main.find('.site-comp-check:checked').length;
+		if ((!this.selected_doctypes || this.selected_doctypes.length === 0) && site_comps_checked === 0) {
+			frappe.msgprint(__('Please select at least one DocType or site component'));
+			return;
+		}
+
+		// Skip dependency check when no doctypes selected (site-components-only backup)
 		if (!this.selected_doctypes || this.selected_doctypes.length === 0) {
-			frappe.msgprint(__('Please select at least one DocType'));
+			this.execute_immediate_backup();
 			return;
 		}
 
@@ -945,20 +1002,19 @@ class PartialBackupPage {
 		const status_elem = this.page.main.find('#backup-status');
 		status_elem.html('<span class="text-primary"><span class="fa fa-spinner fa-spin"></span> Starting backup job...</span>');
 
-		// Prepare field transformations
+		// Collect selected site components
+		const site_components = [];
+		this.page.main.find('.site-comp-check:checked').each(function() {
+			site_components.push($(this).val());
+		});
+
 		const transformations = this.field_transformations.length > 0
 			? JSON.stringify(this.field_transformations)
 			: null;
 
-		// Prepare table transformations
 		const table_transformations = this.table_transformations.length > 0
 			? JSON.stringify(this.table_transformations)
 			: null;
-
-		console.log('Field transformations:', this.field_transformations);
-		console.log('Transformations JSON:', transformations);
-		console.log('Table transformations:', this.table_transformations);
-		console.log('Table transformations JSON:', table_transformations);
 
 		// Start background job
 		frappe.call({
@@ -968,7 +1024,8 @@ class PartialBackupPage {
 				export_format: this.export_format,
 				include_files: this.include_files,
 				field_transformations: transformations,
-				table_transformations: table_transformations
+				table_transformations: table_transformations,
+				site_components: site_components.length ? JSON.stringify(site_components) : null
 			},
 			callback: (r) => {
 				if (r.message && r.message.job_id) {
@@ -1019,14 +1076,16 @@ class PartialBackupPage {
 						const progress = job_data.progress;
 
 						if (status === 'completed') {
-							// Job completed - download the file
+							// One final status refresh so table shows completed states
+							this.update_status_table(detailed_status, summary);
 							status_elem.html(
 								`<span class="text-success">
 									<span class="fa fa-check"></span>
 									Backup completed! Downloading...
 								</span>`
 							);
-							this.download_backup(this.job_id);
+							// Small delay so the final table render is visible
+							setTimeout(() => this.download_backup(this.job_id), 500);
 						} else if (status === 'failed') {
 							status_elem.html(
 								`<span class="text-danger">
@@ -1073,7 +1132,7 @@ class PartialBackupPage {
 		if (summary) {
 			const pending_text = summary.pending > 0 ? `Pending: <strong class="text-muted">${summary.pending}</strong> | ` : '';
 			summary_elem.html(`
-				Total: <strong>${summary.total_doctypes}</strong> doctypes |
+				Total: <strong>${summary.total_doctypes}</strong> items |
 				Completed: <strong class="text-success">${summary.completed}</strong> |
 				Processing: <strong class="text-primary">${summary.processing}</strong> |
 				${pending_text}Failed: <strong class="text-danger">${summary.failed}</strong> |
@@ -1093,15 +1152,25 @@ class PartialBackupPage {
 		detailed_status.forEach((item, index) => {
 			const status_badge = this.get_status_badge(item.status);
 			const time_display = item.updated_at ? this.format_time(item.updated_at) : '-';
-			const error_icon = item.error ? `<span class="fa fa-exclamation-circle text-danger" title="${item.error}"></span>` : '';
+			const error_icon = item.error
+				? `<span class="fa fa-exclamation-circle text-danger" title="${frappe.utils.escape_html(item.error || '')}"></span>`
+				: '';
+
+			const is_site_comp = item.type === 'site_component';
+			const name_cell = is_site_comp
+				? `<em><span class="fa fa-cloud text-muted" style="margin-right:4px;"></span>${item.doctype}</em> ${error_icon}`
+				: `<strong>${item.doctype}</strong> ${error_icon}`;
+			const table_cell = `<code style="font-size:0.85em;">${item.table_name}</code>`;
+			const records_cell = is_site_comp ? '<span class="text-muted">—</span>' : item.records.toLocaleString();
+			const row_class = `status-row-${item.status}${is_site_comp ? ' status-row-site-component' : ''}`;
 
 			const row = `
-				<tr class="status-row-${item.status}">
+				<tr class="${row_class}">
 					<td>${index + 1}</td>
-					<td><strong>${item.doctype}</strong> ${error_icon}</td>
-					<td><code>${item.table_name}</code></td>
+					<td>${name_cell}</td>
+					<td>${table_cell}</td>
 					<td class="text-right">${item.size_mb.toFixed(2)}</td>
-					<td class="text-right">${item.records.toLocaleString()}</td>
+					<td class="text-right">${records_cell}</td>
 					<td>${status_badge}</td>
 					<td class="text-muted small">${time_display}</td>
 				</tr>
@@ -1190,8 +1259,8 @@ class PartialBackupPage {
 
 							console.log('Binary data length:', binary_data.length);
 
-							// Set correct MIME type based on export format
-							const mime_type = this.export_format === 'sql'
+							// Set correct MIME type based on actual filename (SQL may be wrapped in zip when site components included)
+							const mime_type = (result.filename && result.filename.endsWith('.sql'))
 								? 'application/sql'
 								: 'application/zip';
 							const blob = new Blob([array], { type: mime_type });

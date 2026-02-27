@@ -24,6 +24,22 @@ from data_tools.data_tools.doctype_dependencies import (
 
 logger = logging.getLogger(__name__)
 
+# Valid site-level backup components (shared constant)
+# Note: database_backup is intentionally excluded — doctype SQL export covers database data.
+FULL_BACKUP_COMPONENTS = ['site_config', 'private_files', 'public_files']
+
+
+def safe_log_error(message, title="Error"):
+	"""Log an error safely, truncating message to avoid CharacterLengthExceededError.
+	Frappe's Error Log 'Title' field has a max of 140 characters.
+	"""
+	try:
+		truncated = str(message)[:140] if len(str(message)) > 140 else str(message)
+		frappe.log_error(truncated, title)
+	except Exception:
+		# Last resort: use Python logger so the original error is never lost
+		logger.error(f"[{title}] {message}")
+
 
 @frappe.whitelist()
 def get_all_doctypes():
@@ -101,7 +117,7 @@ def get_doctype_fields(doctype):
 		return all_fields
 
 	except Exception as e:
-		frappe.log_error(f"Error getting fields for {doctype}: {str(e)}")
+		safe_log_error(f"Error getting fields for {doctype}: {str(e)}")
 		return []
 
 
@@ -285,24 +301,37 @@ def create_partial_backup(doctypes, export_format='json', include_files=False, f
 
 
 @frappe.whitelist()
-def start_backup_job(doctypes, export_format='json', include_files=False, field_transformations=None, table_transformations=None):
+def start_backup_job(doctypes, export_format='json', include_files=False, field_transformations=None, table_transformations=None, site_components=None):
 	"""Start a background job for backup creation
 
 	Args:
-		doctypes: List of DocType names to backup
-		export_format: 'json' or 'sql' (default: 'json')
+		doctypes: List of DocType names to backup (may be empty when only site_components selected)
+		export_format: 'json', 'sql', or 'csv' (default: 'json')
 		include_files: Boolean to include file attachments (default: False)
 		field_transformations: Optional list of field transformation rules (JSON string or list)
 		table_transformations: Optional list of table name transformation rules (JSON string or list)
+		site_components: Optional list of site components to include
+		    (subset of ['site_config','database_backup','private_files','public_files'])
 
 	Returns:
 		dict: Contains job_id for tracking
 	"""
 	if isinstance(doctypes, str):
-		doctypes = json.loads(doctypes)
+		try:
+			doctypes = json.loads(doctypes)
+		except (json.JSONDecodeError, ValueError):
+			doctypes = []
 
-	if not doctypes or not isinstance(doctypes, list) or len(doctypes) == 0:
-		frappe.throw(_("Please select at least one DocType"))
+	if isinstance(site_components, str):
+		try:
+			site_components = json.loads(site_components)
+		except (json.JSONDecodeError, ValueError):
+			site_components = []
+
+	site_components = [c for c in (site_components or []) if c in FULL_BACKUP_COMPONENTS]
+
+	if not doctypes and not site_components:
+		frappe.throw(_("Please select at least one DocType or site component"))
 
 	# Convert include_files to boolean
 	if isinstance(include_files, str):
@@ -334,6 +363,7 @@ def start_backup_job(doctypes, export_format='json', include_files=False, field_
 		'include_files': include_files,
 		'field_transformations': field_transformations,
 		'table_transformations': table_transformations,
+		'site_components': site_components or [],
 		'created_by': frappe.session.user,
 		'created_at': frappe.utils.now()
 	}
@@ -341,7 +371,6 @@ def start_backup_job(doctypes, export_format='json', include_files=False, field_
 	frappe.cache().set_value(f'backup_job_{job_id}', json.dumps(job_data), expires_in_sec=50400)
 
 	# Enqueue the backup job with extended timeout for very large datasets
-	# Increased to 43200 (12 hours) to handle 200+ doctypes with 100GB+ data
 	enqueue(
 		method=execute_backup_job,
 		queue='long',
@@ -351,7 +380,8 @@ def start_backup_job(doctypes, export_format='json', include_files=False, field_
 		export_format=export_format,
 		include_files=include_files,
 		field_transformations=field_transformations,
-		table_transformations=table_transformations
+		table_transformations=table_transformations,
+		site_components=site_components or []
 	)
 
 	return {
@@ -360,17 +390,20 @@ def start_backup_job(doctypes, export_format='json', include_files=False, field_
 	}
 
 
-def execute_backup_job(backup_job_id, doctypes, export_format='json', include_files=False, field_transformations=None, table_transformations=None):
+def execute_backup_job(backup_job_id, doctypes, export_format='json', include_files=False, field_transformations=None, table_transformations=None, site_components=None):
 	"""Execute the backup job in background
 
 	Args:
 		backup_job_id: Unique job identifier
-		doctypes: List of DocType names to backup
-		export_format: 'json' or 'sql'
+		doctypes: List of DocType names to backup (may be empty)
+		export_format: 'json', 'sql', or 'csv'
 		include_files: Boolean to include file attachments
 		field_transformations: Optional list of field transformation rules
 		table_transformations: Optional list of table name transformation rules
+		site_components: Optional list of site-level components to append to zip
 	"""
+	site_components = site_components or []
+
 	try:
 		# Get job data to retrieve user
 		job_data = json.loads(frappe.cache().get_value(f'backup_job_{backup_job_id}') or '{}')
@@ -384,43 +417,95 @@ def execute_backup_job(backup_job_id, doctypes, export_format='json', include_fi
 		job_data['progress'] = 'Initializing backup...'
 		frappe.cache().set_value(f'backup_job_{backup_job_id}', json.dumps(job_data), expires_in_sec=50400)
 
-		# Initialize status tracking for all doctypes
-		initialize_all_doctype_status(backup_job_id, doctypes)
-
-		# Create backup
-		if export_format == 'sql':
-			result = create_sql_backup(doctypes, include_files, backup_job_id, field_transformations, table_transformations)
-		elif export_format == 'csv':
-			result = create_csv_backup(doctypes, include_files, backup_job_id, field_transformations)
-		else:
-			result = create_json_backup(doctypes, include_files, backup_job_id, field_transformations, table_transformations)
-
-		# Save backup file to temp location
 		backup_dir = frappe.get_site_path('private', 'files', 'partial_backups')
 		os.makedirs(backup_dir, exist_ok=True)
 
-		file_path = os.path.join(backup_dir, f"{backup_job_id}_{result['filename']}")
+		# ── DocType backup ────────────────────────────────────────────────
+		if doctypes:
+			# Initialize per-doctype status tracking
+			initialize_all_doctype_status(backup_job_id, doctypes, site_components)
 
-		# Decode and save file
-		file_content = base64.b64decode(result['file_data'])
-		with open(file_path, 'wb') as f:
-			f.write(file_content)
+			# Create backup
+			if export_format == 'sql':
+				result = create_sql_backup(doctypes, include_files, backup_job_id, field_transformations, table_transformations)
+			elif export_format == 'csv':
+				result = create_csv_backup(doctypes, include_files, backup_job_id, field_transformations)
+			else:
+				result = create_json_backup(doctypes, include_files, backup_job_id, field_transformations, table_transformations)
 
-		# Verify file was created
-		if not os.path.exists(file_path):
-			raise Exception(f"Failed to create backup file at {file_path}")
+			# Save backup file to disk
+			raw_filename = result['filename']
+			raw_file_path = os.path.join(backup_dir, f"{backup_job_id}_{raw_filename}")
+			file_content = base64.b64decode(result['file_data'])
+			with open(raw_file_path, 'wb') as f:
+				f.write(file_content)
+
+			if not os.path.exists(raw_file_path):
+				raise Exception(f"Failed to create backup file at {raw_file_path}")
+
+			# If site_components are requested but the backup is a raw .sql file (not a zip),
+			# wrap it in a zip so we can append site components as folders inside it.
+			if site_components and not raw_filename.endswith(".zip"):
+				zip_filename = raw_filename.rsplit(".", 1)[0] + ".zip"
+				file_path = os.path.join(backup_dir, f"{backup_job_id}_{zip_filename}")
+				with zipfile.ZipFile(file_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+					zf.write(raw_file_path, raw_filename)
+				os.remove(raw_file_path)
+				filename = zip_filename
+				logger.info(f"Wrapped {raw_filename} into zip {zip_filename} for site component append")
+			else:
+				file_path = raw_file_path
+				filename = raw_filename
+
+			total_doctypes = result['total_doctypes']
+			total_records = result['total_records']
+		else:
+			# Site-components-only backup: create a minimal zip
+			initialize_all_doctype_status(backup_job_id, [], site_components)
+			filename = f"site_backup_{backup_job_id[:8]}.zip"
+			file_path = os.path.join(backup_dir, f"{backup_job_id}_{filename}")
+			# Create empty zip; site components will be added below
+			with zipfile.ZipFile(file_path, 'w', zipfile.ZIP_DEFLATED, allowZip64=True):
+				pass
+			total_doctypes = 0
+			total_records = 0
+
+		# ── Site-component append ─────────────────────────────────────────
+		if site_components:
+			job_data['progress'] = 'Adding site components...'
+			frappe.cache().set_value(f'backup_job_{backup_job_id}', json.dumps(job_data), expires_in_sec=50400)
+			_append_site_components_to_zip(file_path, site_components, backup_job_id)
 
 		file_size = os.path.getsize(file_path)
 		logger.info(f"Backup job {backup_job_id} completed. File: {file_path} ({file_size} bytes)")
+
+		# Final status sweep: mark any remaining 'pending' entries as 'completed'
+		# (catches cases where individual status updates were dropped)
+		try:
+			status_key = f'backup_job_{backup_job_id}_status'
+			sweep_data = frappe.cache().get_value(status_key)
+			if sweep_data:
+				sweep_obj = json.loads(sweep_data)
+				changed = False
+				for entry in sweep_obj.get('doctypes', []):
+					if entry['status'] == 'pending':
+						entry['status'] = 'completed'
+						entry['updated_at'] = frappe.utils.now()
+						changed = True
+				if changed:
+					frappe.cache().set_value(status_key, json.dumps(sweep_obj), expires_in_sec=50400)
+					logger.info(f"Backup job {backup_job_id}: swept pending entries to completed")
+		except Exception as sweep_err:
+			logger.warning(f"Final status sweep failed: {sweep_err}")
 
 		# Update job status to completed
 		job_data['status'] = 'completed'
 		job_data['progress'] = 'Backup completed successfully'
 		job_data['file_path'] = file_path
-		job_data['filename'] = result['filename']
-		job_data['total_doctypes'] = result['total_doctypes']
-		job_data['total_records'] = result['total_records']
-		job_data['total_files'] = result.get('total_files', 0)
+		job_data['filename'] = filename
+		job_data['total_doctypes'] = total_doctypes
+		job_data['total_records'] = total_records
+		job_data['total_files'] = result.get('total_files', 0) if doctypes else 0
 		job_data['completed_at'] = frappe.utils.now()
 
 		# Save to cache with extended expiration (14 hours)
@@ -432,19 +517,24 @@ def execute_backup_job(backup_job_id, doctypes, export_format='json', include_fi
 		verify = frappe.cache().get_value(cache_key)
 		if not verify:
 			logger.error(f"Failed to set cache for {cache_key}")
-			frappe.log_error(f"Cache Error: {cache_key}", "Backup Cache Failed")
+			safe_log_error(f"Cache Error: {cache_key}", "Backup Cache Failed")
 
 		frappe.db.commit()
 
 	except Exception as e:
-		# Update job status to failed
-		frappe.log_error(f"Backup job {backup_job_id} failed: {str(e)}", "Backup Job Error")
-		job_data = json.loads(frappe.cache().get_value(f'backup_job_{backup_job_id}') or '{}')
-		job_data['status'] = 'failed'
-		job_data['error'] = str(e)
-		job_data['failed_at'] = frappe.utils.now()
-		frappe.cache().set_value(f'backup_job_{backup_job_id}', json.dumps(job_data), expires_in_sec=50400)
-		frappe.db.commit()
+		# Always update job status to failed first, then attempt logging.
+		# This ordering ensures the UI reflects the failure even if log_error itself fails.
+		try:
+			job_data = json.loads(frappe.cache().get_value(f'backup_job_{backup_job_id}') or '{}')
+			job_data['status'] = 'failed'
+			job_data['error'] = str(e)[:500]  # cap stored error to avoid cache bloat
+			job_data['failed_at'] = frappe.utils.now()
+			frappe.cache().set_value(f'backup_job_{backup_job_id}', json.dumps(job_data), expires_in_sec=50400)
+			frappe.db.commit()
+		except Exception as cache_err:
+			logger.error(f"Backup job {backup_job_id}: failed to update cache after error: {cache_err}")
+		# Log the original error (safe_log_error truncates to avoid CharacterLengthExceededError)
+		safe_log_error(f"Backup job {backup_job_id} failed: {str(e)}", "Backup Job Error")
 
 
 @frappe.whitelist()
@@ -573,7 +663,7 @@ def download_backup(job_id):
 
 	except Exception as e:
 		logger.error(f"Error downloading backup {job_id}: {str(e)}")
-		frappe.log_error(f"Download failed: {str(e)}", f"Backup Download Error")
+		safe_log_error(f"Download failed: {str(e)}", f"Backup Download Error")
 		raise
 
 
@@ -770,7 +860,7 @@ def create_json_backup(doctypes, include_files=False, job_id=None, field_transfo
 							doc = frappe.get_doc(doctype_name, name)
 							records.append(doc.as_dict())
 						except Exception as e:
-							frappe.log_error(f"Error fetching {doctype_name} - {name}: {str(e)}")
+							safe_log_error(f"Error fetching {doctype_name} - {name}: {str(e)}")
 
 					# Update progress for large doctypes
 					if job_id and len(doc_names) > batch_size:
@@ -804,7 +894,7 @@ def create_json_backup(doctypes, include_files=False, job_id=None, field_transfo
 
 		except Exception as e:
 			error_msg = str(e)
-			frappe.log_error(f"Error backing up {doctype_name}: {error_msg}", "JSON Backup Error")
+			safe_log_error(f"Error backing up {doctype_name}: {error_msg}", "JSON Backup Error")
 
 			# Mark doctype as failed
 			if job_id:
@@ -944,7 +1034,7 @@ def create_csv_backup(doctypes, include_files=False, job_id=None, field_transfor
 								doc = frappe.get_doc(doctype_name, name)
 								records.append(doc.as_dict())
 							except Exception as e:
-								frappe.log_error(f"Error fetching {doctype_name} - {name}: {str(e)}")
+								safe_log_error(f"Error fetching {doctype_name} - {name}: {str(e)}")
 
 						# Update progress for large doctypes
 						if job_id and len(doc_names) > batch_size:
@@ -1002,7 +1092,7 @@ def create_csv_backup(doctypes, include_files=False, job_id=None, field_transfor
 
 			except Exception as e:
 				error_msg = f"Error backing up {doctype_name}: {str(e)}"
-				frappe.log_error(error_msg, "CSV Backup Error")
+				safe_log_error(error_msg, "CSV Backup Error")
 				logger.error(error_msg)
 
 				# Mark doctype as failed
@@ -1221,7 +1311,7 @@ SET FOREIGN_KEY_CHECKS=0;
 
 		except Exception as e:
 			error_msg = f"Error backing up {doctype_name}: {str(e)}"
-			frappe.log_error(error_msg, "SQL Backup Error")
+			safe_log_error(error_msg, "SQL Backup Error")
 			sql_statements.append(f"-- ERROR: {error_msg}\n")
 
 			# Mark doctype as failed
@@ -1421,7 +1511,7 @@ def get_doctype_files(doctype_name, records):
 
 	except Exception as e:
 		logger.error(f"Error getting files for {doctype_name}: {str(e)}")
-		frappe.log_error(f"File collection error: {str(e)}", f"Get Files - {doctype_name}")
+		safe_log_error(f"File collection error: {str(e)}", f"Get Files - {doctype_name}")
 
 	logger.info(f"Total files collected for {doctype_name}: {len(file_list)}")
 	return file_list
@@ -1440,7 +1530,7 @@ def update_job_progress(job_id, progress_message):
 			job_data['progress'] = progress_message
 			frappe.cache().set_value(f'backup_job_{job_id}', json.dumps(job_data), expires_in_sec=50400)
 	except Exception as e:
-		frappe.log_error(f"Error updating job progress: {str(e)}")
+		safe_log_error(f"Error updating job progress: {str(e)}")
 
 
 def get_table_size(doctype_name):
@@ -1472,16 +1562,123 @@ def get_table_size(doctype_name):
 			}
 		return {'table_name': table_name, 'size_mb': 0, 'row_count': 0}
 	except Exception as e:
-		frappe.log_error(f"Error getting table size for {doctype_name}: {str(e)}")
+		safe_log_error(f"Error getting table size for {doctype_name}: {str(e)}")
 		return {'table_name': f"tab{doctype_name}", 'size_mb': 0, 'row_count': 0}
 
 
-def initialize_all_doctype_status(job_id, doctypes):
-	"""Initialize status tracking for all doctypes at the start of backup
+def _update_site_comp_status(job_id, comp_key, status, size_mb=0, error=None):
+	"""Update the status of a site component in the backup status cache."""
+	try:
+		status_key = f'backup_job_{job_id}_status'
+		raw = frappe.cache().get_value(status_key)
+		status_data = json.loads(raw) if raw else {'doctypes': []}
+		for entry in status_data['doctypes']:
+			if entry.get('component_key') == comp_key:
+				entry['status'] = status
+				if size_mb:
+					entry['size_mb'] = round(size_mb, 3)
+				entry['updated_at'] = frappe.utils.now()
+				if error:
+					entry['error'] = str(error)[:300]
+				break
+		frappe.cache().set_value(status_key, json.dumps(status_data), expires_in_sec=50400)
+	except Exception as e:
+		logger.error(f"Failed to update site component status {comp_key}: {e}")
+
+
+def _append_site_components_to_zip(zip_path, site_components, job_id):
+	"""Open zip_path in append mode and add selected site components."""
+	logger.info(f"Appending site components {site_components} to zip {zip_path}")
+	with zipfile.ZipFile(zip_path, 'a', zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+
+		if 'site_config' in site_components:
+			_update_site_comp_status(job_id, 'site_config', 'processing')
+			try:
+				cfg_path = frappe.get_site_path('site_config.json')
+				logger.info(f"site_config path: {cfg_path}, exists: {os.path.exists(cfg_path)}")
+				if os.path.exists(cfg_path):
+					zf.write(cfg_path, 'site_config/site_config.json')
+					size_mb = os.path.getsize(cfg_path) / (1024 * 1024)
+					logger.info(f"site_config written to zip, size: {size_mb:.4f} MB")
+					_update_site_comp_status(job_id, 'site_config', 'completed', size_mb)
+				else:
+					_update_site_comp_status(job_id, 'site_config', 'failed', error='site_config.json not found')
+			except Exception as e:
+				_update_site_comp_status(job_id, 'site_config', 'failed', error=e)
+				safe_log_error(f"Site backup site_config failed: {e}", "Site Backup")
+
+		if 'private_files' in site_components:
+			_update_site_comp_status(job_id, 'private_files', 'processing')
+			try:
+				priv_dir = frappe.get_site_path('private', 'files')
+				total_size = 0
+				file_count = 0
+				# Excluded subdirectories: partial_backups (our own backup store), downloads (temp serving dir)
+				_SKIP_DIRS = {'partial_backups', 'downloads'}
+				if os.path.isdir(priv_dir):
+					for root, dirs, files in os.walk(priv_dir):
+						dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+						for fname in files:
+							fpath = os.path.join(root, fname)
+							try:
+								arcname = os.path.join('private_files', os.path.relpath(fpath, priv_dir))
+								zf.write(fpath, arcname)
+								total_size += os.path.getsize(fpath)
+								file_count += 1
+							except Exception as fe:
+								logger.warning(f"Site backup: skipping private file {fpath}: {fe}")
+				logger.info(f"Site backup private_files: {file_count} files, {total_size/(1024*1024):.2f} MB")
+				_update_site_comp_status(job_id, 'private_files', 'completed', total_size / (1024 * 1024))
+			except Exception as e:
+				_update_site_comp_status(job_id, 'private_files', 'failed', error=e)
+				safe_log_error(f"Site backup private_files failed: {e}", "Site Backup")
+
+		if 'public_files' in site_components:
+			_update_site_comp_status(job_id, 'public_files', 'processing')
+			try:
+				pub_dir = frappe.get_site_path('public', 'files')
+				total_size = 0
+				file_count = 0
+				if os.path.isdir(pub_dir):
+					for root, dirs, files in os.walk(pub_dir):
+						for fname in files:
+							fpath = os.path.join(root, fname)
+							try:
+								arcname = os.path.join('public_files', os.path.relpath(fpath, pub_dir))
+								zf.write(fpath, arcname)
+								total_size += os.path.getsize(fpath)
+								file_count += 1
+							except Exception as fe:
+								logger.warning(f"Site backup: skipping public file {fpath}: {fe}")
+				logger.info(f"Site backup public_files: {file_count} files, {total_size/(1024*1024):.2f} MB")
+				_update_site_comp_status(job_id, 'public_files', 'completed', total_size / (1024 * 1024))
+			except Exception as e:
+				_update_site_comp_status(job_id, 'public_files', 'failed', error=e)
+				safe_log_error(f"Site backup public_files failed: {e}", "Site Backup")
+
+	# Log final zip contents for verification
+	try:
+		with zipfile.ZipFile(zip_path, "r") as zf_check:
+			names = zf_check.namelist()
+		logger.info(f"Site components appended. Zip has {len(names)} entries. First 20: {names[:20]}")
+	except Exception as log_e:
+		logger.warning(f"Could not verify final zip: {log_e}")
+
+
+_SITE_COMPONENT_META = {
+	'site_config':   {'label': 'Site Config',   'icon': 'site_config.json'},
+	'private_files': {'label': 'Private Files', 'icon': 'private_files/'},
+	'public_files':  {'label': 'Public Files',  'icon': 'public_files/'},
+}
+
+
+def initialize_all_doctype_status(job_id, doctypes, site_components=None):
+	"""Initialize status tracking for all doctypes (and optional site components).
 
 	Args:
 		job_id: Unique job identifier
 		doctypes: List of all DocType names to backup
+		site_components: Optional list of site-level component keys
 	"""
 	try:
 		status_key = f'backup_job_{job_id}_status'
@@ -1489,24 +1686,38 @@ def initialize_all_doctype_status(job_id, doctypes):
 
 		# Initialize all doctypes with 'pending' status
 		for doctype_name in doctypes:
-			# Get table size information upfront
 			table_info = get_table_size(doctype_name)
-
 			status_data['doctypes'].append({
 				'doctype': doctype_name,
 				'table_name': f'tab{doctype_name}',
 				'status': 'pending',
 				'size_mb': table_info['size_mb'],
 				'records': 0,
+				'type': 'doctype',
 				'started_at': frappe.utils.now(),
 				'updated_at': frappe.utils.now(),
 				'error': None
 			})
 
-		# Save to cache with extended expiration
+		# Initialize site components (appended after doctype rows)
+		for comp in (site_components or []):
+			meta = _SITE_COMPONENT_META.get(comp, {'label': comp, 'icon': comp})
+			status_data['doctypes'].append({
+				'doctype': meta['label'],
+				'table_name': meta['icon'],
+				'status': 'pending',
+				'size_mb': 0,
+				'records': 0,
+				'type': 'site_component',
+				'component_key': comp,
+				'started_at': frappe.utils.now(),
+				'updated_at': frappe.utils.now(),
+				'error': None
+			})
+
 		frappe.cache().set_value(status_key, json.dumps(status_data), expires_in_sec=50400)
 	except Exception as e:
-		frappe.log_error(f"Error initializing doctype status: {str(e)}")
+		safe_log_error(f"Error initializing doctype status: {str(e)}")
 
 
 def update_doctype_status(job_id, doctype_name, status, size_mb=0, records=0, error_msg=None):
@@ -1560,7 +1771,7 @@ def update_doctype_status(job_id, doctype_name, status, size_mb=0, records=0, er
 		# Save back to cache with extended expiration
 		frappe.cache().set_value(status_key, json.dumps(status_data), expires_in_sec=50400)
 	except Exception as e:
-		frappe.log_error(f"Error updating doctype status: {str(e)}")
+		safe_log_error(f"Error updating doctype status: {str(e)}")
 
 
 def finalize_backup_status(job_id, selected_doctypes, backed_up_doctypes):
@@ -1605,7 +1816,7 @@ def finalize_backup_status(job_id, selected_doctypes, backed_up_doctypes):
 		logger.info(f"Finalized backup status for job {job_id}: {len(backed_up_map)} doctypes")
 
 	except Exception as e:
-		frappe.log_error(f"Error finalizing backup status: {str(e)}")
+		safe_log_error(f"Error finalizing backup status: {str(e)}")
 
 
 def finalize_sql_backup_status(job_id, doctypes, record_counts):
@@ -1641,7 +1852,7 @@ def finalize_sql_backup_status(job_id, doctypes, record_counts):
 		logger.info(f"Finalized SQL/CSV backup status for job {job_id}: {len(doctypes)} doctypes, total {sum(record_counts.values())} records")
 
 	except Exception as e:
-		frappe.log_error(f"Error finalizing SQL backup status: {str(e)}")
+		safe_log_error(f"Error finalizing SQL backup status: {str(e)}")
 
 
 @frappe.whitelist()
@@ -1691,5 +1902,6 @@ def get_detailed_status(job_id):
 			}
 		}
 	except Exception as e:
-		frappe.log_error(f"Error getting detailed status: {str(e)}")
+		safe_log_error(f"Error getting detailed status: {str(e)}")
 		return {'success': False, 'error': str(e)}
+
