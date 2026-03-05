@@ -1204,7 +1204,6 @@ def create_sql_backup(doctypes, include_files=False, job_id=None, field_transfor
 			db_name=frappe.conf.db_name,
 			user=frappe.conf.db_name,
 			password=frappe.conf.db_password,
-			db_socket=frappe.conf.get('db_socket'),
 			db_host=frappe.conf.get('db_host'),
 			db_port=frappe.conf.get('db_port'),
 			db_type=frappe.conf.db_type,
