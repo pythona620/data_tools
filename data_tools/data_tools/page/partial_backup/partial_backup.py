@@ -16,6 +16,8 @@ import shutil
 from pathlib import Path
 import logging
 import csv
+import tempfile
+import gzip
 from data_tools.data_tools.doctype_dependencies import (
 	get_dependency_summary,
 	get_dependency_graph,
@@ -1163,272 +1165,223 @@ def create_csv_backup(doctypes, include_files=False, job_id=None, field_transfor
 
 
 def create_sql_backup(doctypes, include_files=False, job_id=None, field_transformations=None, table_transformations=None):
-	"""Create SQL backup of selected DocTypes
+	"""Create SQL backup of selected DocTypes using frappe's built-in backup process
 
 	Args:
 		doctypes: List of DocType names to backup
 		include_files: Boolean to include file attachments
 		job_id: Optional job ID for progress tracking
-		field_transformations: Optional list of field transformation rules
-		table_transformations: Optional list of table name transformation rules
+		field_transformations: Optional list of field transformation rules (not supported in SQL mode)
+		table_transformations: Optional list of table name transformation rules (not supported in SQL mode)
 	"""
-	sql_statements = []
+	import tempfile
+	import gzip
+	from frappe.utils.backups import BackupGenerator
+
+	# Log warning if transformations are requested
+	if field_transformations or table_transformations:
+		logger.warning("Field and table transformations are not supported in SQL backup mode. Use JSON or CSV format for transformations.")
+		if job_id:
+			update_job_progress(job_id, "Note: Transformations not supported in SQL mode. Creating backup without transformations...")
+
 	total_records = 0
 	total_files = 0
 	file_paths = []
-	doctype_record_counts = {}  # Track record count per doctype for status finalization
+	doctype_record_counts = {}
 
-	# Add header comment
-	sql_statements.append(f"""-- Partial Backup SQL Export
--- Created by: {frappe.session.user}
--- Creation date: {frappe.utils.now()}
--- Frappe version: {frappe.__version__}
--- Total DocTypes: {len(doctypes)}
--- Include Files: {include_files}
---
--- This file contains SQL statements to backup selected DocTypes
--- WARNING: This will DROP and recreate tables!
---
+	try:
+		# Update progress
+		if job_id:
+			update_job_progress(job_id, f"Initializing backup for {len(doctypes)} DocTypes using frappe's built-in backup process...")
 
-SET FOREIGN_KEY_CHECKS=0;
+		# Create temporary directory for backup
+		temp_dir = tempfile.mkdtemp(prefix='partial_backup_')
+		backup_db_path = os.path.join(temp_dir, 'partial_backup.sql.gz')
 
-""")
+		# Initialize frappe's BackupGenerator with include_doctypes for partial backup
+		# This uses mysqldump/pg_dump which is much safer and more efficient than manual SQL generation
+		backup_generator = BackupGenerator(
+			db_name=frappe.conf.db_name,
+			user=frappe.conf.db_name,
+			password=frappe.conf.db_password,
+			db_socket=frappe.conf.get('db_socket'),
+			db_host=frappe.conf.get('db_host'),
+			db_port=frappe.conf.get('db_port'),
+			db_type=frappe.conf.db_type,
+			backup_path_db=backup_db_path,
+			include_doctypes=','.join(doctypes),  # This makes it a partial backup
+			verbose=True
+		)
 
-	for idx, doctype_name in enumerate(doctypes):
-		try:
-			# Get table size information
-			table_info = get_table_size(doctype_name)
-
-			# Update progress and status if job_id is provided
-			if job_id:
-				update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - Size: {table_info['size_mb']}MB, Rows: {table_info['row_count']}")
+		# Update progress
+		if job_id:
+			for idx, doctype_name in enumerate(doctypes):
+				table_info = get_table_size(doctype_name)
 				update_doctype_status(job_id, doctype_name, 'processing', table_info['size_mb'], 0)
 
-			# Get DocType definition
-			doctype_doc = frappe.get_doc("DocType", doctype_name)
-			table_name = f"tab{doctype_name}"
+		# Take the database dump using frappe's optimized process
+		logger.info(f"Starting backup using frappe BackupGenerator for {len(doctypes)} DocTypes")
+		if job_id:
+			update_job_progress(job_id, f"Creating database dump using mysqldump/pg_dump (this is safer and prevents database crashes)...")
 
-			# Apply table name transformation if specified
-			transformed_table_name = apply_table_transformation(table_name, table_transformations)
+		backup_generator.take_dump()
 
-			sql_statements.append(f"\n-- ==========================================")
-			sql_statements.append(f"-- DocType: {doctype_name}")
-			sql_statements.append(f"-- Module: {doctype_doc.module}")
-			if transformed_table_name != table_name:
-				sql_statements.append(f"-- Table Name Transformation: {table_name} → {transformed_table_name}")
-			sql_statements.append(f"-- ==========================================\n")
+		# Verify backup was created
+		if not os.path.exists(backup_db_path):
+			raise Exception(f"Backup file was not created at {backup_db_path}")
 
-			# Get table structure
-			create_table_sql = frappe.db.sql(f"SHOW CREATE TABLE `{table_name}`", as_dict=True)
-			if create_table_sql:
-				sql_statements.append(f"DROP TABLE IF EXISTS `{transformed_table_name}`;")
-				# Replace table name in CREATE TABLE statement
-				create_stmt = create_table_sql[0]['Create Table']
-				create_stmt = create_stmt.replace(f"`{table_name}`", f"`{transformed_table_name}`", 1)
-				sql_statements.append(create_stmt + ";")
-				sql_statements.append("")
+		logger.info(f"Backup created successfully at {backup_db_path}, size: {os.path.getsize(backup_db_path)} bytes")
 
-			# Get all records
-			records_count = 0
-			records = []
-			if doctype_doc.issingle:
-				# Single DocType
-				if frappe.db.exists(doctype_name, doctype_name):
-					records = frappe.db.get_all(
-						doctype_name,
-						fields=['*'],
-						as_list=False
-					)
-					if records:
-						# Apply field transformations if specified
-						if field_transformations:
-							records = apply_field_transformations(records, doctype_name, field_transformations)
+		# Count records for each doctype
+		for idx, doctype_name in enumerate(doctypes):
+			try:
+				doctype_doc = frappe.get_doc("DocType", doctype_name)
+				if doctype_doc.issingle:
+					records_count = 1 if frappe.db.exists(doctype_name, doctype_name) else 0
+				else:
+					records_count = frappe.db.count(doctype_name)
 
-						records_count = len(records)
-						insert_sql = generate_insert_statements(transformed_table_name, records)
-						sql_statements.extend(insert_sql)
-			else:
-				# Regular DocType - get all documents in batches for large datasets
-				batch_size = 5000  # Process 5000 records at a time for SQL
-				offset = 0
-				records_count = 0
-				all_records = []  # Collect for file attachment processing
+				total_records += records_count
+				doctype_record_counts[doctype_name] = records_count
 
-				while True:
-					# Fetch batch of records
-					batch_records = frappe.db.get_all(
-						doctype_name,
-						fields=['*'],
-						as_list=False,
-						limit_start=offset,
-						limit_page_length=batch_size
-					)
+				# Update doctype status
+				if job_id:
+					table_info = get_table_size(doctype_name)
+					update_doctype_status(job_id, doctype_name, 'completed', table_info['size_mb'], records_count)
+			except Exception as e:
+				logger.error(f"Error counting records for {doctype_name}: {str(e)}")
+				if job_id:
+					update_doctype_status(job_id, doctype_name, 'failed', 0, 0, str(e))
 
-					if not batch_records:
-						break
-
-					# Apply field transformations if specified
-					if field_transformations:
-						batch_records = apply_field_transformations(batch_records, doctype_name, field_transformations)
-
-					records_count += len(batch_records)
-					insert_sql = generate_insert_statements(transformed_table_name, batch_records)
-					sql_statements.extend(insert_sql)
-
-					# Collect records if files need to be included
-					if include_files:
-						all_records.extend(batch_records)
-
-					# Update progress for large doctypes
-					if job_id and records_count % (batch_size * 2) == 0:
-						update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - {records_count} records exported...")
-
-					offset += batch_size
-
-					# If we got fewer records than batch_size, we've reached the end
-					if len(batch_records) < batch_size:
-						break
-
-				# Set records for file collection
-				if include_files:
-					records = all_records
-
-			# Collect file attachments if requested
-			if include_files and records_count > 0:
-				doctype_files = get_doctype_files(doctype_name, records)
-				file_paths.extend(doctype_files)
-				total_files += len(doctype_files)
-
-			total_records += records_count
-			sql_statements.append(f"-- Records exported: {records_count}\n")
-
-			# Track record count for this doctype
-			doctype_record_counts[doctype_name] = records_count
-
-			# Mark doctype as completed
+		# Collect file attachments if requested
+		if include_files:
 			if job_id:
-				update_doctype_status(job_id, doctype_name, 'completed', table_info['size_mb'], records_count)
+				update_job_progress(job_id, "Collecting file attachments...")
 
+			for doctype_name in doctypes:
+				try:
+					# Get records for file collection
+					doctype_doc = frappe.get_doc("DocType", doctype_name)
+					if doctype_doc.issingle:
+						if frappe.db.exists(doctype_name, doctype_name):
+							records = frappe.db.get_all(doctype_name, fields=['*'], as_list=False)
+						else:
+							records = []
+					else:
+						records = frappe.db.get_all(doctype_name, fields=['*'], as_list=False)
+
+					doctype_files = get_doctype_files(doctype_name, records)
+					file_paths.extend(doctype_files)
+					total_files += len(doctype_files)
+				except Exception as e:
+					logger.error(f"Error collecting files for {doctype_name}: {str(e)}")
+
+		# Read the backup file
+		with open(backup_db_path, 'rb') as f:
+			sql_gz_content = f.read()
+
+		# Decompress the SQL file
+		sql_content = gzip.decompress(sql_gz_content).decode('utf-8')
+
+		# If files are included, create a ZIP with SQL + files
+		if include_files and file_paths:
+			if job_id:
+				update_job_progress(job_id, f"Creating archive with {len(file_paths)} files...")
+
+			zip_buffer = BytesIO()
+			with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as zip_file:
+				# Add SQL file
+				zip_file.writestr('backup.sql', sql_content)
+
+				# Add metadata
+				metadata = {
+					"backup_type": "partial_sql",
+					"created_by": frappe.session.user,
+					"creation_date": frappe.utils.now(),
+					"frappe_version": frappe.__version__,
+					"doctypes": doctypes,
+					"total_records": total_records,
+					"total_files": total_files,
+					"include_files": include_files
+				}
+				zip_file.writestr('metadata.json', json.dumps(metadata, indent=2, default=str))
+
+				# Add files
+				files_added = 0
+				files_failed = 0
+
+				for file_info in file_paths:
+					try:
+						file_url = file_info['file_path']
+
+						# Get the actual file path on disk
+						if file_url.startswith('/files/'):
+							file_path = frappe.get_site_path('public', 'files', file_url.replace('/files/', ''))
+						elif file_url.startswith('/private/files/'):
+							file_path = frappe.get_site_path('private', 'files', file_url.replace('/private/files/', ''))
+						else:
+							file_path = frappe.get_site_path() + file_url
+
+						if os.path.exists(file_path):
+							arcname = f"files{file_url}"
+							zip_file.write(file_path, arcname)
+							files_added += 1
+						else:
+							logger.warning(f"File not found: {file_path}")
+							files_failed += 1
+					except Exception as e:
+						logger.error(f"Error adding file {file_info.get('file_path')}: {str(e)}")
+						files_failed += 1
+
+				logger.info(f"SQL backup - Files added: {files_added}, failed: {files_failed}")
+
+			zip_buffer.seek(0)
+			file_data = base64.b64encode(zip_buffer.getvalue()).decode()
+			filename = f"partial_backup_{frappe.utils.now_datetime().strftime('%Y%m%d_%H%M%S')}.zip"
+		else:
+			# Just SQL file
+			file_data = base64.b64encode(sql_content.encode('utf-8')).decode()
+			filename = f"partial_backup_{frappe.utils.now_datetime().strftime('%Y%m%d_%H%M%S')}.sql"
+
+		# Finalize status
+		if job_id:
+			finalize_sql_backup_status(job_id, doctypes, doctype_record_counts)
+
+		# Clean up temporary directory
+		try:
+			shutil.rmtree(temp_dir)
 		except Exception as e:
-			error_msg = f"Error backing up {doctype_name}: {str(e)}"
-			safe_log_error(error_msg, "SQL Backup Error")
-			sql_statements.append(f"-- ERROR: {error_msg}\n")
+			logger.warning(f"Error cleaning up temp directory: {str(e)}")
 
-			# Mark doctype as failed
-			if job_id:
+		return {
+			"success": True,
+			"file_data": file_data,
+			"filename": filename,
+			"total_doctypes": len(doctypes),
+			"total_records": total_records,
+			"total_files": total_files
+		}
+
+	except Exception as e:
+		error_msg = f"Error creating SQL backup: {str(e)}"
+		logger.error(error_msg)
+		safe_log_error(error_msg, "SQL Backup Error")
+
+		# Mark all doctypes as failed
+		if job_id:
+			for doctype_name in doctypes:
 				update_doctype_status(job_id, doctype_name, 'failed', 0, 0, error_msg)
 
-	sql_statements.append(f"\nSET FOREIGN_KEY_CHECKS=1;")
-	sql_statements.append(f"\n-- Total records exported: {total_records}")
-	sql_statements.append(f"-- Total files: {total_files}")
-	sql_statements.append(f"-- Backup completed: {frappe.utils.now()}\n")
+		# Clean up temp directory if it exists
+		if 'temp_dir' in locals():
+			try:
+				shutil.rmtree(temp_dir)
+			except:
+				pass
 
-	# Finalize status for all successfully processed doctypes
-	if job_id:
-		finalize_sql_backup_status(job_id, doctypes, doctype_record_counts)
-
-	# Combine all SQL statements
-	sql_content = "\n".join(sql_statements)
-
-	# If files are included, create a ZIP with SQL + files
-	if include_files and file_paths:
-		if job_id:
-			update_job_progress(job_id, f"Creating archive with {len(file_paths)} files...")
-
-		zip_buffer = BytesIO()
-		with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
-			# Add SQL file
-			zip_file.writestr('backup.sql', sql_content)
-
-			# Add files
-			files_added = 0
-			files_failed = 0
-
-			for file_info in file_paths:
-				try:
-					# Handle both absolute and relative paths
-					file_url = file_info['file_path']
-
-					# Get the actual file path on disk
-					if file_url.startswith('/files/'):
-						# Public file
-						file_path = frappe.get_site_path('public', 'files', file_url.replace('/files/', ''))
-					elif file_url.startswith('/private/files/'):
-						# Private file
-						file_path = frappe.get_site_path('private', 'files', file_url.replace('/private/files/', ''))
-					else:
-						# Try direct path
-						file_path = frappe.get_site_path() + file_url
-
-					if os.path.exists(file_path):
-						arcname = f"files{file_url}"
-						zip_file.write(file_path, arcname)
-						files_added += 1
-						logger.debug(f"Added file: {file_url}")
-					else:
-						logger.warning(f"File not found: {file_path}")
-						files_failed += 1
-				except Exception as e:
-					logger.error(f"Error adding file {file_info.get('file_path')}: {str(e)}")
-					files_failed += 1
-
-			logger.info(f"SQL backup - Files added: {files_added}, failed: {files_failed}")
-
-		zip_buffer.seek(0)
-		file_data = base64.b64encode(zip_buffer.getvalue()).decode()
-		filename = f"partial_backup_{frappe.utils.now_datetime().strftime('%Y%m%d_%H%M%S')}.zip"
-	else:
-		# Just SQL file
-		file_data = base64.b64encode(sql_content.encode('utf-8')).decode()
-		filename = f"partial_backup_{frappe.utils.now_datetime().strftime('%Y%m%d_%H%M%S')}.sql"
-
-	return {
-		"success": True,
-		"file_data": file_data,
-		"filename": filename,
-		"total_doctypes": len(doctypes),
-		"total_records": total_records,
-		"total_files": total_files
-	}
+		raise
 
 
-def generate_insert_statements(table_name, records):
-	"""Generate INSERT statements from records"""
-	if not records:
-		return []
-
-	statements = []
-
-	# Get column names from first record
-	columns = list(records[0].keys())
-	column_list = ", ".join([f"`{col}`" for col in columns])
-
-	# Generate INSERT statements in batches
-	batch_size = 100
-	for i in range(0, len(records), batch_size):
-		batch = records[i:i + batch_size]
-		values_list = []
-
-		for record in batch:
-			values = []
-			for col in columns:
-				value = record.get(col)
-				if value is None:
-					values.append("NULL")
-				elif isinstance(value, (int, float)):
-					values.append(str(value))
-				else:
-					# Escape string values
-					escaped_value = str(value).replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
-					values.append(f"'{escaped_value}'")
-			values_list.append(f"({', '.join(values)})")
-
-		insert_stmt = f"INSERT INTO `{table_name}` ({column_list}) VALUES\n  "
-		insert_stmt += ",\n  ".join(values_list) + ";"
-		statements.append(insert_stmt)
-		statements.append("")
-
-	return statements
 
 
 def get_doctype_files(doctype_name, records):
