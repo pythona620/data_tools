@@ -6,18 +6,14 @@ import frappe
 import json
 import os
 from frappe import _
-from frappe.model.document import get_controller
 import zipfile
 from io import BytesIO, StringIO
 import base64
 import uuid
 from frappe.utils.background_jobs import enqueue
-import shutil
-from pathlib import Path
 import logging
 import csv
 import tempfile
-import gzip
 from data_tools.data_tools.doctype_dependencies import (
 	get_dependency_summary,
 	get_dependency_graph,
@@ -41,6 +37,75 @@ def safe_log_error(message, title="Error"):
 	except Exception:
 		# Last resort: use Python logger so the original error is never lost
 		logger.error(f"[{title}] {message}")
+
+
+def save_backup_job_to_db(job_id, job_data):
+	"""Save backup job information to database for persistence across cache expiration
+
+	Args:
+		job_id: Unique job identifier
+		job_data: Dictionary containing job information
+	"""
+	try:
+		# Check if record exists
+		existing = frappe.db.sql("""
+			SELECT name FROM `tabSingles`
+			WHERE doctype = 'Backup Job Data'
+			AND field = %s
+		""", (job_id,))
+
+		# Convert job_data to JSON string for storage
+		job_json = json.dumps(job_data, default=str)
+
+		if existing:
+			# Update existing record
+			frappe.db.sql("""
+				UPDATE `tabSingles`
+				SET value = %s
+				WHERE doctype = 'Backup Job Data'
+				AND field = %s
+			""", (job_json, job_id))
+		else:
+			# Insert new record
+			frappe.db.sql("""
+				INSERT INTO `tabSingles` (doctype, field, value)
+				VALUES ('Backup Job Data', %s, %s)
+			""", (job_id, job_json))
+
+		frappe.db.commit()
+		logger.info(f"Saved backup job {job_id} to database")
+	except Exception as e:
+		logger.error(f"Error saving backup job to database: {str(e)}")
+		# Don't raise - this is a best-effort persistence mechanism
+
+
+def get_backup_job_from_db(job_id):
+	"""Retrieve backup job information from database
+
+	Args:
+		job_id: Unique job identifier
+
+	Returns:
+		dict: Job information or None if not found
+	"""
+	try:
+		result = frappe.db.sql("""
+			SELECT value FROM `tabSingles`
+			WHERE doctype = 'Backup Job Data'
+			AND field = %s
+		""", (job_id,), as_dict=False)
+
+		if result and len(result) > 0:
+			job_json = result[0][0]
+			job_data = json.loads(job_json)
+			logger.info(f"Retrieved backup job {job_id} from database")
+			return job_data
+		else:
+			logger.info(f"Backup job {job_id} not found in database")
+			return None
+	except Exception as e:
+		logger.error(f"Error retrieving backup job from database: {str(e)}")
+		return None
 
 
 @frappe.whitelist()
@@ -521,6 +586,9 @@ def execute_backup_job(backup_job_id, doctypes, export_format='json', include_fi
 			logger.error(f"Failed to set cache for {cache_key}")
 			safe_log_error(f"Cache Error: {cache_key}", "Backup Cache Failed")
 
+		# IMPORTANT: Store job metadata in database for persistence (survives page refresh and cache expiration)
+		save_backup_job_to_db(backup_job_id, job_data)
+
 		frappe.db.commit()
 
 	except Exception as e:
@@ -532,6 +600,10 @@ def execute_backup_job(backup_job_id, doctypes, export_format='json', include_fi
 			job_data['error'] = str(e)[:500]  # cap stored error to avoid cache bloat
 			job_data['failed_at'] = frappe.utils.now()
 			frappe.cache().set_value(f'backup_job_{backup_job_id}', json.dumps(job_data), expires_in_sec=50400)
+
+			# Store failed job in database as well
+			save_backup_job_to_db(backup_job_id, job_data)
+
 			frappe.db.commit()
 		except Exception as cache_err:
 			logger.error(f"Backup job {backup_job_id}: failed to update cache after error: {cache_err}")
@@ -549,15 +621,20 @@ def get_job_status(job_id):
 	Returns:
 		dict: Job status information
 	"""
+	# Try cache first (for real-time updates during backup)
 	job_data = frappe.cache().get_value(f'backup_job_{job_id}')
 
-	if not job_data:
-		return {
-			'status': 'not_found',
-			'error': 'Job not found or expired'
-		}
+	if job_data:
+		job_info = json.loads(job_data)
+	else:
+		# If not in cache, check database (for persistence after page refresh)
+		job_info = get_backup_job_from_db(job_id)
 
-	job_info = json.loads(job_data)
+		if not job_info:
+			return {
+				'status': 'not_found',
+				'error': 'Job not found or expired'
+			}
 
 	return {
 		'status': job_info.get('status'),
@@ -565,8 +642,75 @@ def get_job_status(job_id):
 		'error': job_info.get('error'),
 		'total_doctypes': job_info.get('total_doctypes'),
 		'total_records': job_info.get('total_records'),
-		'total_files': job_info.get('total_files', 0)
+		'total_files': job_info.get('total_files', 0),
+		'file_path': job_info.get('file_path'),
+		'filename': job_info.get('filename'),
+		'completed_at': job_info.get('completed_at')
 	}
+
+
+@frappe.whitelist()
+def get_active_backup_jobs():
+	"""Get all active (running or queued) backup jobs for the current user
+
+	Returns:
+		list: List of active backup jobs with their status
+	"""
+	try:
+		# Get all backup jobs from database for current user
+		results = frappe.db.sql("""
+			SELECT field as job_id, value as job_data
+			FROM `tabSingles`
+			WHERE doctype = 'Backup Job Data'
+		""", as_dict=True)
+
+		active_jobs = []
+		current_user = frappe.session.user
+
+		for row in results:
+			try:
+				job_id = row.get('job_id')
+				job_data_json = row.get('job_data')
+				job_data = json.loads(job_data_json)
+
+				# Only return jobs for current user that are still running or queued
+				if job_data.get('created_by') == current_user:
+					status = job_data.get('status')
+					# Include queued, running jobs, and recently completed/failed ones
+					if status in ['queued', 'running', 'completed', 'failed']:
+						# Check if job is recent (within last 24 hours)
+						created_at = job_data.get('created_at')
+						if created_at:
+							from frappe.utils import get_datetime, now_datetime
+							created_datetime = get_datetime(created_at)
+							age_hours = (now_datetime() - created_datetime).total_seconds() / 3600
+
+							# Only show jobs from last 24 hours
+							if age_hours <= 24:
+								active_jobs.append({
+									'job_id': job_id,
+									'status': status,
+									'progress': job_data.get('progress'),
+									'created_at': created_at,
+									'doctypes': job_data.get('doctypes', []),
+									'export_format': job_data.get('export_format'),
+									'total_doctypes': job_data.get('total_doctypes'),
+									'total_records': job_data.get('total_records'),
+									'error': job_data.get('error')
+								})
+			except Exception as e:
+				logger.error(f"Error processing backup job record: {str(e)}")
+				continue
+
+		# Sort by created_at descending (most recent first)
+		active_jobs.sort(key=lambda x: x.get('created_at', ''), reverse=True)
+
+		logger.info(f"Found {len(active_jobs)} active backup jobs for user {current_user}")
+		return active_jobs
+
+	except Exception as e:
+		logger.error(f"Error getting active backup jobs: {str(e)}")
+		return []
 
 
 @frappe.whitelist()
@@ -581,13 +725,19 @@ def download_backup(job_id):
 	"""
 	try:
 		logger.info(f"Download request for job {job_id}")
+
+		# Try cache first, then database (for persistence after page refresh)
 		job_data = frappe.cache().get_value(f'backup_job_{job_id}')
 
-		if not job_data:
-			logger.error(f"Job {job_id} not found in cache")
-			frappe.throw(_("Job not found or expired"))
+		if job_data:
+			job_info = json.loads(job_data)
+		else:
+			# Get from database if cache expired
+			job_info = get_backup_job_from_db(job_id)
+			if not job_info:
+				logger.error(f"Job {job_id} not found in cache or database")
+				frappe.throw(_("Job not found or expired"))
 
-		job_info = json.loads(job_data)
 		logger.info(f"Job {job_id} status: {job_info.get('status')}")
 
 		if job_info.get('status') != 'completed':
@@ -614,22 +764,17 @@ def download_backup(job_id):
 		if file_size > 10 * 1024 * 1024:  # 10 MB
 			logger.info(f"Large file detected, using direct download method")
 
-			# Move file to private/files for download
+			# Keep file in original location, don't move it (for persistence)
 			filename = job_info.get('filename')
-			download_folder = frappe.get_site_path('private', 'files', 'downloads')
-			os.makedirs(download_folder, exist_ok=True)
 
-			download_path = os.path.join(download_folder, filename)
+			# Store job_id with filename for serving
+			download_token = f"{job_id}_{filename}"
 
-			# Move the file
-			shutil.move(file_path, download_path)
-			logger.info(f"Moved file to {download_path}")
-
-			# Return download URL
+			# Return download URL with job_id
 			return {
 				'success': True,
 				'use_url': True,
-				'download_url': f'/api/method/data_tools.data_tools.page.partial_backup.partial_backup.serve_backup_file?filename={filename}',
+				'download_url': f'/api/method/data_tools.data_tools.page.partial_backup.partial_backup.serve_backup_file?job_id={job_id}',
 				'filename': filename,
 				'total_doctypes': job_info.get('total_doctypes'),
 				'total_records': job_info.get('total_records'),
@@ -645,12 +790,7 @@ def download_backup(job_id):
 			file_data = base64.b64encode(file_content).decode()
 			logger.info(f"Job {job_id} file read successfully, size: {len(file_content)} bytes")
 
-			# Clean up the file after download
-			try:
-				os.remove(file_path)
-				logger.info(f"Job {job_id} file cleaned up")
-			except Exception as e:
-				logger.warning(f"Error removing file {file_path}: {str(e)}")
+			# Keep the file for future downloads (don't delete)
 
 			return {
 				'success': True,
@@ -670,17 +810,27 @@ def download_backup(job_id):
 
 
 @frappe.whitelist()
-def serve_backup_file(filename):
-	"""Serve a backup file for download
+def serve_backup_file(job_id):
+	"""Serve a backup file for download using job_id
 
 	Args:
-		filename: Name of the backup file to serve
+		job_id: Job identifier to locate the backup file
 	"""
 	try:
-		download_folder = frappe.get_site_path('private', 'files', 'downloads')
-		file_path = os.path.join(download_folder, filename)
+		# Get job info from cache or database
+		job_data = frappe.cache().get_value(f'backup_job_{job_id}')
 
-		if not os.path.exists(file_path):
+		if job_data:
+			job_info = json.loads(job_data)
+		else:
+			job_info = get_backup_job_from_db(job_id)
+			if not job_info:
+				frappe.throw(_("Backup job not found"))
+
+		file_path = job_info.get('file_path')
+		filename = job_info.get('filename')
+
+		if not file_path or not os.path.exists(file_path):
 			frappe.throw(_("Backup file not found"))
 
 		# Serve the file
@@ -688,15 +838,10 @@ def serve_backup_file(filename):
 		frappe.local.response.filecontent = open(file_path, 'rb').read()
 		frappe.local.response.type = "download"
 
-		# Clean up after serving
-		try:
-			os.remove(file_path)
-			logger.info(f"Cleaned up downloaded file: {filename}")
-		except Exception as e:
-			logger.warning(f"Error removing file {file_path}: {str(e)}")
+		logger.info(f"Served backup file: {filename} for job {job_id}")
 
 	except Exception as e:
-		logger.error(f"Error serving backup file {filename}: {str(e)}")
+		logger.error(f"Error serving backup file for job {job_id}: {str(e)}")
 		frappe.throw(_("Error downloading file"))
 
 
@@ -1225,38 +1370,81 @@ SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';
 				temp_sql_file.write(f"\n-- ==========================================\n")
 				temp_sql_file.write(f"-- DocType: {doctype_name}\n")
 				temp_sql_file.write(f"-- Module: {doctype_doc.module}\n")
+				if doctype_doc.issingle:
+					temp_sql_file.write(f"-- Type: Single DocType (stored in tabSingles)\n")
 				if transformed_table_name != table_name:
 					temp_sql_file.write(f"-- Table Name Transformation: {table_name} → {transformed_table_name}\n")
 				temp_sql_file.write(f"-- ==========================================\n\n")
 
-				# Get table structure
-				create_table_sql = frappe.db.sql(f"SHOW CREATE TABLE `{table_name}`", as_dict=True)
-				if create_table_sql:
-					temp_sql_file.write(f"DROP TABLE IF EXISTS `{transformed_table_name}`;\n")
-					# Replace table name in CREATE TABLE statement
-					create_stmt = create_table_sql[0]['Create Table']
-					create_stmt = create_stmt.replace(f"`{table_name}`", f"`{transformed_table_name}`", 1)
-					temp_sql_file.write(create_stmt + ";\n\n")
+				# Get table structure (skip for Single DocTypes as they don't have their own tables)
+				if not doctype_doc.issingle:
+					try:
+						create_table_sql = frappe.db.sql(f"SHOW CREATE TABLE `{table_name}`", as_dict=True)
+						if create_table_sql:
+							temp_sql_file.write(f"DROP TABLE IF EXISTS `{transformed_table_name}`;\n")
+							# Replace table name in CREATE TABLE statement
+							create_stmt = create_table_sql[0]['Create Table']
+							create_stmt = create_stmt.replace(f"`{table_name}`", f"`{transformed_table_name}`", 1)
+							temp_sql_file.write(create_stmt + ";\n\n")
+					except Exception as table_err:
+						logger.error(f"Error getting table structure for {doctype_name}: {str(table_err)}")
+						temp_sql_file.write(f"-- WARNING: Could not get table structure for {table_name}\n\n")
+				else:
+					# For Single DocTypes, export data from tabSingles
+					temp_sql_file.write(f"-- Single DocType data is stored in tabSingles table\n")
+					temp_sql_file.write(f"-- Exporting field values for restoration\n\n")
 
 				# Process records in batches with streaming to file
 				records_count = 0
 				all_records = []  # Only for file collection if needed
 
 				if doctype_doc.issingle:
-					# Single DocType
+					# Single DocType - export from tabSingles table
 					if frappe.db.exists(doctype_name, doctype_name):
-						records = frappe.db.get_all(doctype_name, fields=['*'], as_list=False)
-						if records:
-							# Apply field transformations
-							if field_transformations:
-								records = apply_field_transformations(records, doctype_name, field_transformations)
+						try:
+							# Get data from tabSingles table
+							singles_data = frappe.db.sql("""
+								SELECT field, value
+								FROM `tabSingles`
+								WHERE doctype = %s
+								ORDER BY field
+							""", (doctype_name,), as_dict=True)
 
-							records_count = len(records)
-							# Write INSERT statements directly to file
-							write_insert_statements_to_file(temp_sql_file, transformed_table_name, records)
+							if singles_data:
+								# Delete existing entries first
+								temp_sql_file.write(f"DELETE FROM `tabSingles` WHERE doctype = '{doctype_name}';\n\n")
 
-							if include_files:
-								all_records = records
+								# Apply field transformations if specified
+								if field_transformations:
+									# Create a record-like structure for transformations
+									record_dict = {row['field']: row['value'] for row in singles_data}
+									records_for_transform = [record_dict]
+									transformed_records = apply_field_transformations(records_for_transform, doctype_name, field_transformations)
+
+									if transformed_records:
+										# Rebuild singles_data from transformed record
+										transformed_dict = transformed_records[0]
+										singles_data = [
+											{'field': k, 'value': v}
+											for k, v in transformed_dict.items()
+										]
+
+								# Write INSERT statements for tabSingles
+								for row in singles_data:
+									field_name = str(row['field']).replace("'", "\\'")
+									value = str(row['value']).replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r") if row['value'] else ''
+									temp_sql_file.write(f"INSERT INTO `tabSingles` (doctype, field, value) VALUES ('{doctype_name}', '{field_name}', '{value}');\n")
+
+								temp_sql_file.write("\n")
+								records_count = len(singles_data)
+
+								# For file collection, get the full document
+								if include_files:
+									doc = frappe.get_doc(doctype_name, doctype_name)
+									all_records = [doc.as_dict()]
+						except Exception as single_err:
+							logger.error(f"Error exporting Single DocType {doctype_name}: {str(single_err)}")
+							temp_sql_file.write(f"-- ERROR: Could not export Single DocType data: {str(single_err)}\n\n")
 				else:
 					# Regular DocType - use smaller batches and stream to file
 					batch_size = 1000  # Smaller batch size to reduce memory pressure
@@ -1611,6 +1799,28 @@ def get_table_size(doctype_name):
 		dict: Dictionary with table size information
 	"""
 	try:
+		# Check if it's a Single DocType first
+		doctype_meta = frappe.get_meta(doctype_name)
+
+		if doctype_meta.issingle:
+			# Single DocTypes don't have their own tables - they use tabSingles
+			# Count records in tabSingles for this doctype
+			row_count = frappe.db.sql("""
+				SELECT COUNT(*) as count
+				FROM `tabSingles`
+				WHERE doctype = %s
+			""", (doctype_name,), as_dict=True)
+
+			count = row_count[0]['count'] if row_count else 0
+
+			return {
+				'table_name': 'tabSingles',
+				'size_mb': 0.01,  # Negligible size for singles
+				'row_count': count,
+				'is_single': True
+			}
+
+		# Regular DocType - get table size
 		table_name = f"tab{doctype_name}"
 		result = frappe.db.sql(f"""
 			SELECT
@@ -1626,12 +1836,13 @@ def get_table_size(doctype_name):
 			return {
 				'table_name': result[0]['table_name'],
 				'size_mb': result[0]['size_mb'] or 0,
-				'row_count': result[0]['table_rows'] or 0
+				'row_count': result[0]['table_rows'] or 0,
+				'is_single': False
 			}
-		return {'table_name': table_name, 'size_mb': 0, 'row_count': 0}
+		return {'table_name': table_name, 'size_mb': 0, 'row_count': 0, 'is_single': False}
 	except Exception as e:
 		safe_log_error(f"Error getting table size for {doctype_name}: {str(e)}")
-		return {'table_name': f"tab{doctype_name}", 'size_mb': 0, 'row_count': 0}
+		return {'table_name': f"tab{doctype_name}", 'size_mb': 0, 'row_count': 0, 'is_single': False}
 
 
 def _update_site_comp_status(job_id, comp_key, status, size_mb=0, error=None):
@@ -1850,10 +2061,12 @@ def finalize_backup_status(job_id, selected_doctypes, backed_up_doctypes):
 
 	Args:
 		job_id: Unique job identifier
-		selected_doctypes: List of doctype names that were selected for backup
+		selected_doctypes: List of doctype names that were selected for backup (unused, kept for API compatibility)
 		backed_up_doctypes: List of doctype entries from the backup data
 	"""
 	try:
+		# Note: selected_doctypes parameter kept for API compatibility
+		_ = selected_doctypes  # Suppress unused warning
 		status_key = f'backup_job_{job_id}_status'
 		status_data = frappe.cache().get_value(status_key)
 
@@ -1924,6 +2137,59 @@ def finalize_sql_backup_status(job_id, doctypes, record_counts):
 
 
 @frappe.whitelist()
+def debug_job_data(job_id):
+	"""Debug function to get full job data for troubleshooting
+
+	Args:
+		job_id: Unique job identifier
+
+	Returns:
+		dict: Full job data from cache and database
+	"""
+	try:
+		# Check cache
+		cache_data = frappe.cache().get_value(f'backup_job_{job_id}')
+		cache_job_info = json.loads(cache_data) if cache_data else None
+
+		# Check database
+		db_job_info = get_backup_job_from_db(job_id)
+
+		# Check if file exists
+		file_exists = False
+		file_path = None
+		file_size = None
+
+		if cache_job_info and cache_job_info.get('file_path'):
+			file_path = cache_job_info.get('file_path')
+			file_exists = os.path.exists(file_path)
+			if file_exists:
+				file_size = os.path.getsize(file_path)
+		elif db_job_info and db_job_info.get('file_path'):
+			file_path = db_job_info.get('file_path')
+			file_exists = os.path.exists(file_path)
+			if file_exists:
+				file_size = os.path.getsize(file_path)
+
+		return {
+			'success': True,
+			'cache_exists': bool(cache_data),
+			'cache_data': cache_job_info,
+			'db_exists': bool(db_job_info),
+			'db_data': db_job_info,
+			'file_path': file_path,
+			'file_exists': file_exists,
+			'file_size': file_size,
+			'file_size_mb': round(file_size / 1024 / 1024, 2) if file_size else None
+		}
+	except Exception as e:
+		logger.error(f"Error in debug_job_data: {str(e)}")
+		return {
+			'success': False,
+			'error': str(e)
+		}
+
+
+@frappe.whitelist()
 def get_detailed_status(job_id):
 	"""Get detailed status of backup job including per-doctype information
 
@@ -1934,8 +2200,15 @@ def get_detailed_status(job_id):
 		dict: Detailed status information
 	"""
 	try:
-		# Get main job data
-		job_data = json.loads(frappe.cache().get_value(f'backup_job_{job_id}') or '{}')
+		# Get main job data - try cache first, then database
+		cache_data = frappe.cache().get_value(f'backup_job_{job_id}')
+		if cache_data:
+			job_data = json.loads(cache_data)
+		else:
+			# Fallback to database
+			job_data = get_backup_job_from_db(job_id)
+			if not job_data:
+				job_data = {}
 
 		# Get detailed doctype status
 		status_key = f'backup_job_{job_id}_status'
