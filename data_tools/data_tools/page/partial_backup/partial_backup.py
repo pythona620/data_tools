@@ -546,7 +546,7 @@ def execute_backup_job(backup_job_id, doctypes, export_format='json', include_fi
 		file_size = os.path.getsize(file_path)
 		logger.info(f"Backup job {backup_job_id} completed. File: {file_path} ({file_size} bytes)")
 
-		# Final status sweep: mark any remaining 'pending' entries as 'completed'
+		# Final status sweep: mark any remaining 'pending' or 'processing' entries as 'completed'
 		# (catches cases where individual status updates were dropped)
 		try:
 			status_key = f'backup_job_{backup_job_id}_status'
@@ -554,14 +554,19 @@ def execute_backup_job(backup_job_id, doctypes, export_format='json', include_fi
 			if sweep_data:
 				sweep_obj = json.loads(sweep_data)
 				changed = False
+				swept_states = []
 				for entry in sweep_obj.get('doctypes', []):
-					if entry['status'] == 'pending':
+					# Only sweep DocTypes, not site components (which have 'type' == 'site_component')
+					entry_type = entry.get('type', 'doctype')
+					if entry_type == 'doctype' and entry['status'] in ['pending', 'processing']:
+						old_status = entry['status']
 						entry['status'] = 'completed'
 						entry['updated_at'] = frappe.utils.now()
 						changed = True
+						swept_states.append(f"{entry['doctype']}:{old_status}")
 				if changed:
 					frappe.cache().set_value(status_key, json.dumps(sweep_obj), expires_in_sec=50400)
-					logger.info(f"Backup job {backup_job_id}: swept pending entries to completed")
+					logger.info(f"Backup job {backup_job_id}: swept {len(swept_states)} entries to completed: {', '.join(swept_states)}")
 		except Exception as sweep_err:
 			logger.warning(f"Final status sweep failed: {sweep_err}")
 
@@ -767,9 +772,6 @@ def download_backup(job_id):
 			# Keep file in original location, don't move it (for persistence)
 			filename = job_info.get('filename')
 
-			# Store job_id with filename for serving
-			download_token = f"{job_id}_{filename}"
-
 			# Return download URL with job_id
 			return {
 				'success': True,
@@ -811,38 +813,55 @@ def download_backup(job_id):
 
 @frappe.whitelist()
 def serve_backup_file(job_id):
-	"""Serve a backup file for download using job_id
+	"""Serve a backup file for download using job_id with support for large files
 
 	Args:
 		job_id: Job identifier to locate the backup file
 	"""
 	try:
+		logger.info(f"serve_backup_file called for job_id: {job_id}")
+
 		# Get job info from cache or database
 		job_data = frappe.cache().get_value(f'backup_job_{job_id}')
 
 		if job_data:
 			job_info = json.loads(job_data)
+			logger.info(f"Found job in cache")
 		else:
+			logger.info(f"Job not in cache, checking database")
 			job_info = get_backup_job_from_db(job_id)
 			if not job_info:
+				logger.error(f"Job {job_id} not found in database")
 				frappe.throw(_("Backup job not found"))
 
 		file_path = job_info.get('file_path')
 		filename = job_info.get('filename')
 
+		logger.info(f"File path: {file_path}, Filename: {filename}")
+
 		if not file_path or not os.path.exists(file_path):
+			logger.error(f"File not found at path: {file_path}")
 			frappe.throw(_("Backup file not found"))
 
-		# Serve the file
+		file_size = os.path.getsize(file_path)
+		logger.info(f"Serving backup file: {filename} for job {job_id}, size: {file_size / 1024 / 1024:.2f} MB")
+
+		# Read and serve file directly
+		# Nginx timeouts are configured to handle large files (2 hour timeout)
+		with open(file_path, 'rb') as f:
+			file_content = f.read()
+
 		frappe.local.response.filename = filename
-		frappe.local.response.filecontent = open(file_path, 'rb').read()
+		frappe.local.response.filecontent = file_content
 		frappe.local.response.type = "download"
 
-		logger.info(f"Served backup file: {filename} for job {job_id}")
+		logger.info(f"File {filename} loaded into response successfully, size: {len(file_content)} bytes")
 
 	except Exception as e:
 		logger.error(f"Error serving backup file for job {job_id}: {str(e)}")
-		frappe.throw(_("Error downloading file"))
+		import traceback
+		logger.error(traceback.format_exc())
+		frappe.throw(_("Error downloading file: {0}").format(str(e)))
 
 
 def apply_table_transformation(table_name, table_transformations):
@@ -1009,10 +1028,13 @@ def create_json_backup(doctypes, include_files=False, job_id=None, field_transfo
 						except Exception as e:
 							safe_log_error(f"Error fetching {doctype_name} - {name}: {str(e)}")
 
-					# Update progress for large doctypes
+					# Update progress and status for large doctypes
 					if job_id and len(doc_names) > batch_size:
 						progress_pct = ((i + len(batch_names)) / len(doc_names)) * 100
-						update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - {progress_pct:.1f}% ({i + len(batch_names)}/{len(doc_names)} records)...")
+						current_record_count = i + len(batch_names)
+						update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - {progress_pct:.1f}% ({current_record_count}/{len(doc_names)} records)...")
+						# Update doctype status with intermediate record count
+						update_doctype_status(job_id, doctype_name, 'processing', table_info['size_mb'], current_record_count)
 
 			# Apply field transformations if specified
 			if field_transformations:
@@ -1183,10 +1205,13 @@ def create_csv_backup(doctypes, include_files=False, job_id=None, field_transfor
 							except Exception as e:
 								safe_log_error(f"Error fetching {doctype_name} - {name}: {str(e)}")
 
-						# Update progress for large doctypes
+						# Update progress and status for large doctypes
 						if job_id and len(doc_names) > batch_size:
 							progress_pct = ((i + len(batch_names)) / len(doc_names)) * 100
-							update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - {progress_pct:.1f}% ({i + len(batch_names)}/{len(doc_names)} records)...")
+							current_record_count = i + len(batch_names)
+							update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - {progress_pct:.1f}% ({current_record_count}/{len(doc_names)} records)...")
+							# Update doctype status with intermediate record count
+							update_doctype_status(job_id, doctype_name, 'processing', table_info['size_mb'], current_record_count)
 
 				# Apply field transformations if specified
 				if field_transformations:
@@ -1479,9 +1504,11 @@ SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';
 						if include_files:
 							all_records.extend(batch_records)
 
-						# Update progress
+						# Update progress and status with current record count
 						if job_id and records_count % (batch_size * 5) == 0:
 							update_job_progress(job_id, f"Processing {doctype_name} ({idx+1}/{len(doctypes)}) - {records_count} records exported...")
+							# Update doctype status with intermediate record count
+							update_doctype_status(job_id, doctype_name, 'processing', table_info['size_mb'], records_count)
 
 						offset += batch_size
 
@@ -2028,6 +2055,7 @@ def update_doctype_status(job_id, doctype_name, status, size_mb=0, records=0, er
 				break
 
 		if existing_entry:
+			old_status = existing_entry.get('status')
 			existing_entry['status'] = status
 			if size_mb > 0:
 				existing_entry['size_mb'] = size_mb
@@ -2035,6 +2063,9 @@ def update_doctype_status(job_id, doctype_name, status, size_mb=0, records=0, er
 			existing_entry['updated_at'] = frappe.utils.now()
 			if error_msg:
 				existing_entry['error'] = error_msg
+			# Log status transitions for debugging
+			if old_status != status:
+				logger.info(f"Doctype {doctype_name}: {old_status} → {status} (records: {records})")
 		else:
 			status_data['doctypes'].append({
 				'doctype': doctype_name,
@@ -2042,15 +2073,24 @@ def update_doctype_status(job_id, doctype_name, status, size_mb=0, records=0, er
 				'status': status,
 				'size_mb': size_mb,
 				'records': records,
+				'type': 'doctype',
 				'started_at': frappe.utils.now(),
 				'updated_at': frappe.utils.now(),
 				'error': error_msg
 			})
+			logger.info(f"Doctype {doctype_name}: initialized with status {status} (records: {records})")
 
 		# Save back to cache with extended expiration
 		frappe.cache().set_value(status_key, json.dumps(status_data), expires_in_sec=50400)
+
+		# Verify cache write succeeded
+		verify = frappe.cache().get_value(status_key)
+		if not verify:
+			logger.error(f"Failed to persist status update for {doctype_name} to cache!")
+
 	except Exception as e:
-		safe_log_error(f"Error updating doctype status: {str(e)}")
+		logger.error(f"Error updating doctype status for {doctype_name}: {str(e)}")
+		safe_log_error(f"Error updating doctype status for {doctype_name}: {str(e)}")
 
 
 def finalize_backup_status(job_id, selected_doctypes, backed_up_doctypes):

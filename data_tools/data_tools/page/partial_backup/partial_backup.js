@@ -206,10 +206,55 @@ class PartialBackupPage {
 					</div>
 				</div>
 
+				<!-- Recent Backups Card -->
+				<div class="frappe-card" id="recent-backups-card" style="margin-top:16px;display:none;">
+					<div class="frappe-card-head" style="display:flex;justify-content:space-between;align-items:center;">
+						<div>
+							<h4>Recent Backups</h4>
+							<p class="text-muted small" style="margin:5px 0 0 0;">Backups from the last 24 hours</p>
+						</div>
+						<button class="btn btn-sm btn-default" id="refresh-backups-btn">
+							<span class="fa fa-refresh"></span> Refresh
+						</button>
+					</div>
+					<div class="frappe-card-body">
+						<div id="recent-backups-list" style="max-height:400px;overflow-y:auto;"></div>
+					</div>
+				</div>
+
 			</div>
 
 			<style>
 				.partial-backup-container { max-width: 1100px; }
+				.backup-item {
+					border: 1px solid #d1d8dd;
+					border-radius: 6px;
+					padding: 12px;
+					margin-bottom: 10px;
+					background: #fff;
+					display: flex;
+					justify-content: space-between;
+					align-items: center;
+				}
+				.backup-item:hover {
+					background: #f8f9fa;
+				}
+				.backup-item-info {
+					flex: 1;
+				}
+				.backup-item-title {
+					font-weight: 600;
+					margin-bottom: 4px;
+				}
+				.backup-item-meta {
+					font-size: 0.85em;
+					color: #6c757d;
+				}
+				.backup-item-actions {
+					display: flex;
+					gap: 8px;
+					align-items: center;
+				}
 				.status-row-pending    { background:#f5f5f5 !important; }
 				.status-row-processing { background:#e8f4fd !important; }
 				.status-row-completed  { background:#f0f8ed !important; }
@@ -226,6 +271,7 @@ class PartialBackupPage {
 		this.load_doctypes();
 		this.setup_export_format();
 		this.setup_handlers();
+		this.load_existing_backups();
 	}
 
 	load_apps() {
@@ -577,6 +623,14 @@ class PartialBackupPage {
 	setup_handlers() {
 		this.page.main.find('#create-backup-btn').on('click', () => {
 			this.create_backup();
+		});
+
+		this.page.main.find('#refresh-backups-btn').on('click', () => {
+			this.load_existing_backups();
+			frappe.show_alert({
+				message: __('Refreshing backup list...'),
+				indicator: 'blue'
+			});
 		});
 
 		this.page.main.find('#select-all-btn').on('click', () => {
@@ -1084,6 +1138,8 @@ class PartialBackupPage {
 									Backup completed! Downloading...
 								</span>`
 							);
+							// Refresh recent backups list to show the completed backup
+							this.load_existing_backups();
 							// Small delay so the final table render is visible
 							setTimeout(() => this.download_backup(this.job_id), 500);
 						} else if (status === 'failed') {
@@ -1093,6 +1149,8 @@ class PartialBackupPage {
 									Backup failed: ${job_data.error || 'Unknown error'}
 								</span>`
 							);
+							// Refresh recent backups list to show the failed backup
+							this.load_existing_backups();
 							frappe.msgprint(__('Backup failed. Please check the error log.'));
 						} else if (status === 'running' || status === 'queued') {
 							// Update progress message
@@ -1303,6 +1361,82 @@ class PartialBackupPage {
 				status_elem.html('<span class="text-danger">Error downloading backup: ' + (r.message || 'Unknown error') + '</span>');
 			}
 		});
+	}
+
+	load_existing_backups() {
+		frappe.call({
+			method: 'data_tools.data_tools.page.partial_backup.partial_backup.get_active_backup_jobs',
+			callback: (r) => {
+				if (r.message && r.message.length > 0) {
+					this.render_existing_backups(r.message);
+					this.page.main.find('#recent-backups-card').show();
+				} else {
+					this.page.main.find('#recent-backups-card').hide();
+				}
+			},
+			error: (r) => {
+				console.error('Error loading existing backups:', r);
+			}
+		});
+	}
+
+	render_existing_backups(backups) {
+		const container = this.page.main.find('#recent-backups-list');
+		container.empty();
+
+		backups.forEach(backup => {
+			const status_badge = this.get_status_badge(backup.status);
+			const created_date = this.format_timestamp(backup.created_at);
+			const doctypes_count = backup.total_doctypes || backup.doctypes.length;
+			const records_count = backup.total_records ? ` - ${backup.total_records.toLocaleString()} records` : '';
+
+			const item = $(`
+				<div class="backup-item">
+					<div class="backup-item-info">
+						<div class="backup-item-title">
+							${status_badge}
+							${backup.export_format.toUpperCase()} Backup - ${doctypes_count} DocTypes${records_count}
+						</div>
+						<div class="backup-item-meta">
+							<span class="fa fa-clock-o"></span> ${created_date}
+							<span style="margin-left:12px;"><span class="fa fa-user"></span> ${backup.created_by || frappe.session.user}</span>
+						</div>
+					</div>
+					<div class="backup-item-actions">
+						${backup.status === 'completed' ?
+							`<button class="btn btn-sm btn-success download-backup-btn" data-job-id="${backup.job_id}">
+								<span class="fa fa-download"></span> Download
+							</button>` :
+							backup.status === 'running' ?
+							`<span class="text-muted"><span class="fa fa-spinner fa-spin"></span> ${backup.progress || 0}%</span>` :
+							backup.status === 'failed' ?
+							`<span class="text-danger"><span class="fa fa-times"></span> Failed</span>` :
+							`<span class="text-muted"><span class="fa fa-clock-o"></span> Queued</span>`
+						}
+					</div>
+				</div>
+			`);
+
+			// Add download handler for completed backups
+			if (backup.status === 'completed') {
+				item.find('.download-backup-btn').on('click', (e) => {
+					const job_id = $(e.currentTarget).data('job-id');
+					this.download_backup(job_id);
+				});
+			}
+
+			container.append(item);
+		});
+	}
+
+	get_status_badge(status) {
+		const badges = {
+			'completed': '<span class="label label-success">Completed</span>',
+			'running': '<span class="label label-info">Running</span>',
+			'failed': '<span class="label label-danger">Failed</span>',
+			'queued': '<span class="label label-default">Queued</span>'
+		};
+		return badges[status] || '<span class="label label-default">Unknown</span>';
 	}
 
 	show_schedule_dialog() {
