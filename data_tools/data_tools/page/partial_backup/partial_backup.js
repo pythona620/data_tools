@@ -1097,15 +1097,53 @@ class PartialBackupPage {
 					status_elem.html('<span class="text-danger">Failed to start backup job</span>');
 				}
 			},
-			error: () => {
+			error: (r) => {
+				console.error('Backup start error:', r);
+				console.error('Full error object:', JSON.stringify(r, null, 2));
+
+				// Extract detailed error message
+				let error_msg = 'Unknown error';
+				if (r.message) {
+					error_msg = r.message;
+				} else if (r._server_messages) {
+					try {
+						const messages = JSON.parse(r._server_messages);
+						error_msg = messages[0] || r._server_messages;
+					} catch (e) {
+						error_msg = r._server_messages;
+					}
+				} else if (r.exc) {
+					error_msg = r.exc;
+				} else if (r.responseText) {
+					error_msg = r.responseText.substring(0, 200);
+				}
+
 				status_elem.html('<span class="text-danger">Error starting backup job</span>');
-				frappe.msgprint(__('Error starting backup. Please check the error log.'));
+
+				// Show detailed error in popup
+				frappe.msgprint({
+					title: __('Error Starting Backup'),
+					indicator: 'red',
+					message: __('Error: {0}', [error_msg])
+				});
 			}
 		});
 	}
 
 	poll_job_status() {
 		const status_elem = this.page.main.find('#backup-status');
+
+		// Validate job_id before starting to poll
+		if (!this.job_id || this.job_id === 'undefined' || this.job_id === 'null') {
+			console.error('Cannot poll job status: job_id is invalid:', this.job_id);
+			status_elem.html('<span class="text-danger">Error: Backup job ID is missing. Please try starting the backup again.</span>');
+			frappe.msgprint({
+				title: __('Error'),
+				indicator: 'red',
+				message: __('Backup job ID is missing. Please refresh the page and try again.')
+			});
+			return;
+		}
 
 		// Show the status table
 		this.page.main.find('#status-table-card').show();
@@ -1170,10 +1208,47 @@ class PartialBackupPage {
 							// Unknown status, keep polling
 							setTimeout(check_status, 2000);
 						}
+					} else {
+						// Handle error response
+						const error_msg = (r.message && r.message.error) ? r.message.error : 'Unknown error checking job status';
+						console.error('Job status check failed:', r.message);
+						status_elem.html(`<span class="text-danger">Error: ${error_msg}</span>`);
+						frappe.msgprint({
+							title: __('Error'),
+							indicator: 'red',
+							message: __('Error checking job status: {0}', [error_msg])
+						});
 					}
 				},
-				error: () => {
-					status_elem.html('<span class="text-danger">Error checking job status</span>');
+				error: (r) => {
+					console.error('Job status API call failed:', r);
+					console.error('Full error object:', JSON.stringify(r, null, 2));
+
+					// Extract error details from various possible locations
+					let error_detail = 'Unknown error';
+					if (r.message) {
+						error_detail = r.message;
+					} else if (r.statusText) {
+						error_detail = r.statusText;
+					} else if (r.responseText) {
+						try {
+							const response = JSON.parse(r.responseText);
+							error_detail = response.message || response.exc || r.responseText;
+						} catch (e) {
+							error_detail = r.responseText;
+						}
+					} else if (r.exc) {
+						error_detail = r.exc;
+					} else if (r._server_messages) {
+						error_detail = r._server_messages;
+					}
+
+					status_elem.html(`<span class="text-danger">Error checking job status: ${error_detail}</span>`);
+					frappe.msgprint({
+						title: __('Connection Error'),
+						indicator: 'red',
+						message: __('Failed to check job status. Error: {0}', [error_detail])
+					});
 				}
 			});
 		};
@@ -1251,6 +1326,15 @@ class PartialBackupPage {
 		try {
 			const date = new Date(timestamp);
 			return date.toLocaleTimeString();
+		} catch (e) {
+			return timestamp;
+		}
+	}
+
+	format_timestamp(timestamp) {
+		try {
+			const date = new Date(timestamp);
+			return date.toLocaleString();
 		} catch (e) {
 			return timestamp;
 		}
