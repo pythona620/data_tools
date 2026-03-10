@@ -368,6 +368,216 @@ def create_partial_backup(doctypes, export_format='json', include_files=False, f
 
 
 @frappe.whitelist()
+def create_fast_backup(doctypes, include_site_components=False):
+	"""Create a FAST backup with NO tracking, NO transformations, NO background jobs
+
+	This is a synchronous, immediate backup that completes in seconds.
+	Perfect for quick exports without overhead.
+
+	Args:
+		doctypes: List of DocType names or JSON string
+		include_site_components: Boolean to include site_config, private_files, public_files
+
+	Returns:
+		dict: Contains file data for immediate download
+	"""
+	try:
+		# Parse doctypes
+		if isinstance(doctypes, str):
+			try:
+				doctypes = json.loads(doctypes)
+			except (json.JSONDecodeError, ValueError):
+				doctypes = []
+
+		# Parse include_site_components
+		if isinstance(include_site_components, str):
+			include_site_components = include_site_components.lower() in ['true', '1', 'yes']
+
+		if not doctypes or not isinstance(doctypes, list) or len(doctypes) == 0:
+			frappe.throw(_("Please select at least one DocType"))
+
+		logger.info(f"Fast backup starting for {len(doctypes)} doctypes")
+
+		# Generate filename
+		timestamp = frappe.utils.now_datetime().strftime('%Y%m%d_%H%M%S')
+		sql_filename = f"database_backup.sql"
+		zip_filename = f"fast_backup_{timestamp}.zip"
+
+		# Build SQL dump using frappe.db
+		sql_content = []
+
+		# Add header
+		sql_content.append("-- Frappe Fast Backup")
+		sql_content.append(f"-- Generated: {timestamp}")
+		sql_content.append(f"-- Database: {frappe.conf.db_name}")
+		sql_content.append(f"-- Tables: {', '.join(doctypes)}")
+		sql_content.append("")
+		sql_content.append("SET FOREIGN_KEY_CHECKS=0;")
+		sql_content.append("")
+
+		total_records = 0
+
+		# Export each table
+		for doctype in doctypes:
+			table_name = f"tab{doctype}"
+
+			try:
+				# Get table structure
+				create_table = frappe.db.sql(f"SHOW CREATE TABLE `{table_name}`", as_dict=True)
+				if create_table:
+					sql_content.append(f"-- Table: {table_name}")
+					sql_content.append(f"DROP TABLE IF EXISTS `{table_name}`;")
+					sql_content.append(create_table[0]['Create Table'] + ";")
+					sql_content.append("")
+
+				# Get table data
+				data = frappe.db.sql(f"SELECT * FROM `{table_name}`", as_dict=True)
+
+				if data:
+					total_records += len(data)
+
+					# Build INSERT statements (batch them for efficiency)
+					batch_size = 100
+					for i in range(0, len(data), batch_size):
+						batch = data[i:i+batch_size]
+
+						if batch:
+							# Get column names from first row
+							columns = list(batch[0].keys())
+							col_string = ', '.join([f"`{col}`" for col in columns])
+
+							# Build values
+							values_list = []
+							for row in batch:
+								values = []
+								for col in columns:
+									val = row[col]
+									if val is None:
+										values.append('NULL')
+									elif isinstance(val, (int, float)):
+										values.append(str(val))
+									else:
+										# Escape single quotes and wrap in quotes
+										escaped = str(val).replace("'", "''").replace("\\", "\\\\")
+										values.append(f"'{escaped}'")
+								values_list.append(f"({', '.join(values)})")
+
+							insert_stmt = f"INSERT INTO `{table_name}` ({col_string}) VALUES\n"
+							insert_stmt += ',\n'.join(values_list) + ";"
+							sql_content.append(insert_stmt)
+							sql_content.append("")
+
+				logger.info(f"Exported {table_name}: {len(data)} rows")
+
+			except Exception as e:
+				logger.warning(f"Skipping {table_name}: {str(e)}")
+				continue
+
+		# Add footer
+		sql_content.append("SET FOREIGN_KEY_CHECKS=1;")
+		sql_content.append(f"-- Total records: {total_records}")
+
+		# Join all SQL statements
+		sql_text = '\n'.join(sql_content)
+
+		# Compress SQL
+		import gzip
+		sql_compressed = gzip.compress(sql_text.encode('utf-8'))
+
+		# Get site config
+		site_config = frappe.get_site_config()
+		site_config_json = json.dumps(site_config, indent=2, default=str)
+
+		# Create ZIP file containing SQL dump and optionally site components
+		from io import BytesIO
+		zip_buffer = BytesIO()
+
+		total_files = 0
+
+		with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+			# Add compressed SQL dump
+			zf.writestr(sql_filename + '.gz', sql_compressed)
+			logger.info(f"Added SQL dump to ZIP: {len(sql_compressed)} bytes")
+
+			# Add site config
+			zf.writestr('site_config/site_config.json', site_config_json)
+			logger.info("Added site_config.json to ZIP")
+
+			# Add site components if requested
+			if include_site_components:
+				logger.info("Including site components (private and public files)...")
+
+				# Add private files
+				try:
+					priv_dir = frappe.get_site_path('private', 'files')
+					_SKIP_DIRS = {'partial_backups', 'downloads'}  # Skip our own backups
+
+					if os.path.isdir(priv_dir):
+						for root, dirs, files in os.walk(priv_dir):
+							# Skip excluded directories
+							dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+
+							for fname in files:
+								fpath = os.path.join(root, fname)
+								try:
+									arcname = os.path.join('private_files', os.path.relpath(fpath, priv_dir))
+									zf.write(fpath, arcname)
+									total_files += 1
+								except Exception as fe:
+									logger.warning(f"Skipping private file {fpath}: {fe}")
+
+					logger.info(f"Added {total_files} private files")
+				except Exception as e:
+					logger.warning(f"Error adding private files: {e}")
+
+				# Add public files
+				try:
+					pub_dir = frappe.get_site_path('public', 'files')
+					pub_file_count = 0
+
+					if os.path.isdir(pub_dir):
+						for root, dirs, files in os.walk(pub_dir):
+							for fname in files:
+								fpath = os.path.join(root, fname)
+								try:
+									arcname = os.path.join('public_files', os.path.relpath(fpath, pub_dir))
+									zf.write(fpath, arcname)
+									pub_file_count += 1
+									total_files += 1
+								except Exception as fe:
+									logger.warning(f"Skipping public file {fpath}: {fe}")
+
+					logger.info(f"Added {pub_file_count} public files")
+				except Exception as e:
+					logger.warning(f"Error adding public files: {e}")
+
+		# Get ZIP data
+		zip_data = zip_buffer.getvalue()
+
+		# Encode to base64
+		file_data = base64.b64encode(zip_data).decode()
+
+		components_msg = f" + {total_files} files" if include_site_components else " + site_config"
+		logger.info(f"Fast backup completed: {len(doctypes)} tables, {total_records} records, {len(zip_data)} bytes{components_msg}")
+
+		return {
+			'success': True,
+			'file_data': file_data,
+			'filename': zip_filename,
+			'total_doctypes': len(doctypes),
+			'total_records': total_records,
+			'total_files': total_files,
+			'file_size': len(zip_data)
+		}
+
+	except Exception as e:
+		logger.error(f"Fast backup error: {str(e)}")
+		import traceback
+		logger.error(traceback.format_exc())
+		frappe.throw(_("Fast backup failed: {0}").format(str(e)))
+
+
+@frappe.whitelist()
 def start_backup_job(doctypes, export_format='json', include_files=False, field_transformations=None, table_transformations=None, site_components=None):
 	"""Start a background job for backup creation
 

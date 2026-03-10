@@ -175,6 +175,13 @@ class PartialBackupPage {
 							<button class="btn btn-primary btn-sm" id="create-backup-btn">
 								<span class="fa fa-download"></span> Create Backup
 							</button>
+							<button class="btn btn-success btn-sm" id="fast-backup-btn" style="margin-left:8px;">
+								<span class="fa fa-bolt"></span> Fast Backup (No Tracking)
+							</button>
+							<label style="margin-left:16px;font-size:0.9em;cursor:pointer;">
+								<input type="checkbox" id="fast-backup-include-files" style="margin-right:6px;">
+								Include Site Files (private & public)
+							</label>
 							<span id="backup-status" class="text-muted" style="margin-left:14px;font-size:0.92em;"></span>
 						</div>
 					</div>
@@ -623,6 +630,10 @@ class PartialBackupPage {
 	setup_handlers() {
 		this.page.main.find('#create-backup-btn').on('click', () => {
 			this.create_backup();
+		});
+
+		this.page.main.find('#fast-backup-btn').on('click', () => {
+			this.create_fast_backup();
 		});
 
 		this.page.main.find('#refresh-backups-btn').on('click', () => {
@@ -1123,6 +1134,94 @@ class PartialBackupPage {
 				// Show detailed error in popup
 				frappe.msgprint({
 					title: __('Error Starting Backup'),
+					indicator: 'red',
+					message: __('Error: {0}', [error_msg])
+				});
+			}
+		});
+	}
+
+	create_fast_backup() {
+		const status_elem = this.page.main.find('#backup-status');
+
+		// Validate selections
+		if (!this.selected_doctypes || this.selected_doctypes.length === 0) {
+			frappe.msgprint(__('Please select at least one DocType'));
+			return;
+		}
+
+		// Check if site files should be included
+		const include_files = this.page.main.find('#fast-backup-include-files').is(':checked');
+
+		// Show loading
+		const loading_msg = include_files
+			? 'Creating fast backup with site files (may take longer)...'
+			: 'Creating fast backup (no tracking)...';
+		status_elem.html(`<span class="text-primary"><span class="fa fa-spinner fa-spin"></span> ${loading_msg}</span>`);
+
+		// Call fast backup API
+		frappe.call({
+			method: 'data_tools.data_tools.page.partial_backup.partial_backup.create_fast_backup',
+			args: {
+				doctypes: this.selected_doctypes,
+				include_site_components: include_files
+			},
+			callback: (r) => {
+				if (r.message && r.message.success) {
+					console.log('Fast backup completed:', r.message);
+
+					// Decode base64 and trigger download
+					const binary_data = atob(r.message.file_data);
+					const array = new Uint8Array(binary_data.length);
+					for (let i = 0; i < binary_data.length; i++) {
+						array[i] = binary_data.charCodeAt(i);
+					}
+
+					// Detect file type based on filename
+					const mime_type = r.message.filename.endsWith('.zip')
+						? 'application/zip'
+						: 'application/gzip';
+
+					const blob = new Blob([array], { type: mime_type });
+					const url = window.URL.createObjectURL(blob);
+					const a = document.createElement('a');
+					a.href = url;
+					a.download = r.message.filename;
+					document.body.appendChild(a);
+					a.click();
+					document.body.removeChild(a);
+					window.URL.revokeObjectURL(url);
+
+					// Build success message
+					let success_msg = `${r.message.total_doctypes} DocTypes + site_config`;
+					if (r.message.total_files && r.message.total_files > 0) {
+						success_msg += ` + ${r.message.total_files} files`;
+					}
+
+					status_elem.html(
+						`<span class="text-success">
+							<span class="fa fa-check"></span>
+							Fast backup downloaded: ${success_msg}
+							(${(r.message.file_size / 1024 / 1024).toFixed(2)} MB)
+						</span>`
+					);
+
+					frappe.show_alert({
+						message: __('Fast backup completed and downloaded!'),
+						indicator: 'green'
+					}, 5);
+				} else {
+					status_elem.html('<span class="text-danger">Fast backup failed</span>');
+				}
+			},
+			error: (r) => {
+				console.error('Fast backup error:', r);
+				let error_msg = r.message || r._server_messages || r.exc || 'Unknown error';
+
+				status_elem.html('<span class="text-danger">Fast backup failed</span>');
+
+				frappe.msgprint({
+					title: __('Fast Backup Error'),
 					indicator: 'red',
 					message: __('Error: {0}', [error_msg])
 				});
